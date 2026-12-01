@@ -8,13 +8,20 @@ from pathlib import Path
 
 
 UNKNOWN = "未识别类型"
-LEGACY_TYPE_MAP = {"普通（蓝色）": "稀有", "史诗（紫色）": "史诗", "传说（金色）": "传说"}
+LEGACY_TYPE_MAP = {
+    "普通（蓝色）": "稀有", "RARE": "稀有",
+    "史诗（紫色）": "史诗", "史詩": "史诗", "EPIC": "史诗",
+    "传说（金色）": "传说", "傳說": "传说", "傳說級": "传说", "LEGENDARY": "传说",
+}
 SPARK_TYPES = ("稀有", "史诗", "传说")
 
 
 def normalize_pack_type(pack_type: str) -> str:
     name = (pack_type or "").strip()
-    return LEGACY_TYPE_MAP.get(name, name or UNKNOWN)
+    key = "".join(name.split()).upper()
+    if key in SPARK_TYPES:
+        return key
+    return LEGACY_TYPE_MAP.get(key, name or UNKNOWN)
 
 
 def is_spark_pack(pack_type: str) -> bool:
@@ -67,21 +74,28 @@ class Ledger:
                     updated_at TEXT NOT NULL
                 )
             """)
+            for (original,) in self.db.execute("SELECT DISTINCT pack_type FROM entries").fetchall():
+                name = normalize_pack_type(original)
+                if name != original:
+                    self.db.execute("UPDATE entries SET pack_type = ? WHERE pack_type IS ?", (name, original))
             if not self.db.execute("SELECT 1 FROM pack_type_counts LIMIT 1").fetchone():
-                counts = {}
+                now = datetime.now().astimezone().isoformat(timespec="seconds")
                 for row in self.db.execute("SELECT pack_type, SUM(quantity) FROM entries "
                                            "WHERE quantity IS NOT NULL GROUP BY pack_type"):
-                    name = normalize_pack_type(row[0])
-                    counts[name] = counts.get(name, 0) + row[1]
-                now = datetime.now().astimezone().isoformat(timespec="seconds")
-                for name, count in counts.items():
-                    self._add_type_count(name, count, now)
+                    self._add_type_count(row[0], row[1], now)
+            else:
+                for original, count, updated_at in self.db.execute(
+                        "SELECT pack_type, count, updated_at FROM pack_type_counts").fetchall():
+                    name = normalize_pack_type(original)
+                    if name != original:
+                        self._add_type_count(name, count, updated_at)
+                        self.db.execute("DELETE FROM pack_type_counts WHERE pack_type = ?", (original,))
 
     def _add_type_count(self, pack_type, quantity, now):
         self.db.execute("""
             INSERT INTO pack_type_counts (pack_type, count, is_spark, updated_at) VALUES (?, ?, ?, ?)
             ON CONFLICT(pack_type) DO UPDATE SET count = count + excluded.count,
-                is_spark = excluded.is_spark, updated_at = excluded.updated_at
+                is_spark = excluded.is_spark, updated_at = max(updated_at, excluded.updated_at)
         """, (pack_type, quantity, int(is_spark_pack(pack_type)), now))
 
     def add(self, quantity, pack_type, reason, screenshot=None, quantity_screenshot=None):
@@ -132,8 +146,11 @@ class Ledger:
                 (quantity, entry_id),
             ).fetchone()
             if row is not None:
+                pack_type = normalize_pack_type(row["pack_type"])
+                if pack_type != row["pack_type"]:
+                    self.db.execute("UPDATE entries SET pack_type = ? WHERE id = ?", (pack_type, entry_id))
                 now = datetime.now().astimezone().isoformat(timespec="seconds")
-                self._add_type_count(normalize_pack_type(row["pack_type"]), quantity, now)
+                self._add_type_count(pack_type, quantity, now)
 
     def dismiss(self, entry_id):
         with self.db:

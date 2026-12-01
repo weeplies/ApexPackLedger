@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from pack_tracker.ledger import SPARK_TYPES, UNKNOWN
+from pack_tracker.ledger import LEGACY_TYPE_MAP, SPARK_TYPES, UNKNOWN
 
 DATA = Path(__file__).resolve().parent / "data"
 REFERENCE = (2560, 1440)
@@ -20,15 +20,30 @@ ANCHORS = {
     # Match the caption beside the remaining-inventory number, excluding the number.
     "single": (1226, 1234, 1405, 1295),
 }
-TYPE_NAMES = {name: name for name in SPARK_TYPES}
-OPEN_TEXT = re.compile(r"开启([1-9][0-9]{0,2})个")
-HOLD_TEXT = re.compile(r"升级([1-9][0-9]{0,2})个")
-ACTIVITY_TEXT = re.compile(r"[《〈<]?\s*Apex\s*Legends\s*[》〉>]?\s*[|丨｜]?\s*(.+)", re.I)
+TYPE_NAMES = {**{name: name for name in SPARK_TYPES}, **LEGACY_TYPE_MAP}
+OPEN_TEXT = re.compile(r"开启([1-9][0-9]{0,2})个|開啟([1-9][0-9]{0,2})個?|OPEN([1-9][0-9]{0,2})(?:PACKS?)?", re.I)
+HOLD_TEXT = re.compile(r"升级([1-9][0-9]{0,2})个|升級([1-9][0-9]{0,2})個?|UPGRADE([1-9][0-9]{0,2})(?:PACKS?)?", re.I)
+HOLD_LABELS = ("按住打开", "按住開啟", "按住打開", "HOLDTOOPEN")
+ACTIVITY_TEXT = re.compile(
+    r"(?P<bracket>[《〈<])?\s*Apex\s*(?P<game>Legends|英雄)\s*"
+    r"(?(bracket)[》〉>]\s*[|丨｜]?|[|丨｜])\s*(?P<name>.+)",
+    re.I,
+)
 TYPE_EDGE_NOISE = " \t\r\n\u3000|丨｜·•….,，。:：;；!?！？_~～"
-TYPE_EXCLUSIONS = ("升级", "开启", "按住", "打开", "心愿单", "价格", "购买", "剩余")
-PRICE_TEXT = re.compile(r"\d{1,3}(?:[,，]\d{3})+")
+TYPE_EXCLUSIONS = ("升级", "升級", "开启", "開啟", "按住", "打开", "打開", "心愿单", "願望清單",
+                   "价格", "價格", "购买", "購買", "剩余", "剩餘")
+ENGLISH_CONTROLS = re.compile(
+    r"(?<![A-Z])(?:OPEN|HOLD|UPGRADE|WISH\s*LIST|PRICE|BUY|REMAINING|PACKS?|GET\s*APEX\s*PACKS?|"
+    r"RESET|MAX|HOLD\s*TO\s*OPEN)(?![A-Z])", re.I,
+)
+PRICE_TEXT = re.compile(r"\d{1,3}(?:[,，]\d{3})+|[$＄¥￥€£]\d|\d[$＄¥￥€£]")
 CHINESE_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
-TITLES = {"chooser": "开启组合包", "batch": "组合包奖励"}
+ENGLISH_CHAR = re.compile(r"[A-Za-z]")
+TITLES = {
+    "chooser": {"开启组合包", "并启组合包", "開啟組合包", "開啟APEX組合包", "OPENPACKS", "OPENAPEXPACKS", "OPENPACK"},
+    "batch": {"组合包奖励", "組合包獎勵", "PACKREWARDS", "APEXPACKREWARDS"},
+}
+MENU_LABELS = ((-.488, "play", {"游玩", "遊玩", "PLAY"}), (.470, "store", {"商店", "STORE"}))
 MIN_ANCHOR = 0.63
 MIN_OCR = 0.88
 
@@ -49,6 +64,22 @@ class Button:
     right: int
     bottom: int
     orange: bool
+
+
+def compact_text(text):
+    return "".join(text.split()).upper()
+
+
+def matches_hold_label(label):
+    if label in HOLD_LABELS:
+        return True
+    if ("HOLD" in label or "OPEN" in label) and SequenceMatcher(None, label, "HOLDTOOPEN").ratio() >= .65:
+        return True
+    return any(
+        label.endswith(target[-1]) and (label.startswith(("按", "一按")) or label.endswith(target[1:]))
+        and SequenceMatcher(None, label, target).ratio() >= .50
+        for target in HOLD_LABELS[:-1]
+    )
 
 
 def crop(frame, bounds):
@@ -213,51 +244,59 @@ class PackScreenDetector:
         if width < 1.15 * height:
             return False
         labels = []
-        for offset, caption in ((-.488, "游玩"), (.470, "商店")):
+        for offset, name, captions in MENU_LABELS:
             x = width // 2 + round(offset * height)
             area = frame[round(.013 * height):round(.056 * height),
-                         x - round(.046 * height):x + round(.046 * height)]
+                         x - round(.05 * height):x + round(.05 * height)]
             ink = white_pixels(area, 190)
             points = cv2.findNonZero(ink)
             if points is None:
                 return False
             left, top, w, h = cv2.boundingRect(points)
-            if not (.036 * height <= w <= .064 * height and .014 * height <= h <= .029 * height):
+            if not (.024 * height <= w <= .095 * height and .014 * height <= h <= .029 * height):
                 return False
             line = cv2.cvtColor(ink[top:top + h, left:left + w], cv2.COLOR_GRAY2BGR)
-            labels.append((caption, line))
-        return all(self.reader.read(("menu", caption), line) == caption for caption, line in labels)
+            labels.append((name, captions, line))
+        return all(compact_text(self.reader.read(("menu", name), line)) in captions
+                   for name, captions, line in labels)
 
     def _title(self, frame, offset):
         height, width = frame.shape[:2]
         ui_scale = min(1.0, width / height / (16 / 9))
         top = round(.03 * height)
-        area = frame[top:round(.16 * height), offset:offset + round(.43 * height)]
+        area = frame[top:round(.16 * height), offset:min(width, offset + round(.54 * height))]
+        if not area.size:
+            return "other"
         scale = min(1, 720 / height)
         small = cv2.resize(area, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
         white = white_pixels(small, 176)
-        joined = cv2.dilate(white, np.ones((3, max(3, round(.017 * height * scale))), np.uint8))
-        contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         unit = height * scale
-        for contour in contours:
-            x, y, w, h = cv2.boundingRect(contour)
-            if not (x <= .115 * unit and .152 * unit * ui_scale <= w <= .40 * unit
-                    and .023 * unit <= h <= .068 * unit and 3.4 * h * ui_scale <= w <= 10 * h):
-                continue
-            ink = cv2.countNonZero(white[y:y + h, x:x + w])
-            if not .085 <= ink / (w * h) <= .47:
-                continue
-            # Threshold the strip so motion behind the title does not invalidate its cache.
-            line = area[round(y / scale):round((y + h) / scale),
-                        round(x / scale):round((x + w) / scale)]
-            line = cv2.cvtColor(white_pixels(line, 180), cv2.COLOR_GRAY2BGR)
-            label = self.reader.read(("title", offset), trim_line(line, line[:, :, 0]), minimum=.82)
-            label = label.lstrip("0123456789-“”‘’\"'|丨｜·•.,，。:：")
-            if label == "并启组合包":
-                label = TITLES["chooser"]
-            for page, caption in TITLES.items():
-                if label == caption:
-                    return page
+        checked = set()
+        # Try the tighter grouping first to keep HUD overlay pixels apart from short titles.
+        for spacing in (.022, .037):
+            joined = cv2.dilate(white, np.ones((3, max(3, round(spacing * unit))), np.uint8))
+            contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for x, y, w, h in map(cv2.boundingRect, contours):
+                if not (x <= .115 * unit and .023 * unit <= h <= .068 * unit):
+                    continue
+                line_mask = white[y:y + h, x:x + w]
+                wx, wy, ink_width, ink_height = cv2.boundingRect(line_mask)
+                if not (.13 * unit * ui_scale <= ink_width <= .52 * unit
+                        and 3.0 * h * ui_scale <= ink_width <= 14 * h):
+                    continue
+                bounds = (x + wx, y + wy, ink_width, ink_height)
+                if bounds in checked or not .085 <= cv2.countNonZero(line_mask) / (w * h) <= .47:
+                    continue
+                checked.add(bounds)
+                # Threshold the strip so motion behind the title does not invalidate its cache.
+                line = area[round(y / scale):round((y + h) / scale),
+                            round(x / scale):round((x + w) / scale)]
+                line = cv2.cvtColor(white_pixels(line, 180), cv2.COLOR_GRAY2BGR)
+                label = self.reader.read(("title", offset), trim_line(line, line[:, :, 0]), minimum=.82)
+                label = compact_text(label).lstrip("0123456789-“”‘’\"'|丨｜·•.,，。:：")
+                for page, captions in TITLES.items():
+                    if label in captions:
+                        return page
         return "other"
 
     def _single(self, frame):
@@ -266,31 +305,32 @@ class PackScreenDetector:
         left, right = center - round(.14 * height), center + round(.19 * height)
         top = round(.80 * height)
         area = frame[top:round(.935 * height), left:right]
-        # The caption contains three orange glyphs directly beneath a longer white line.
+        # The orange remaining label sits directly beneath the white pack caption.
         orange = orange_pixels(area)
         joined = cv2.dilate(orange, np.ones((3, round(.009 * height)), np.uint8))
         contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for x, y, w, h in map(cv2.boundingRect, contours):
-            if not (.022 * height <= w <= .088 * height and .007 * height <= h <= .024 * height
-                    and 2.0 * h <= w <= 5.5 * h and max(.019 * height, .85 * height - top) <= y
+            if not (.022 * height <= w <= .16 * height and .007 * height <= h <= .024 * height
+                    and 2.0 * h <= w <= 10.5 * h and max(.019 * height, .85 * height - top) <= y
                     <= .915 * height - top):
                 continue
             lower = area[y:y + h, x:x + w]
             mask = orange[y:y + h, x:x + w]
             if not .13 <= cv2.countNonZero(mask) / (w * h) <= .66:
                 continue
-            upper = area[y - round(.019 * height):y, x:min(area.shape[1], x + 3 * w)]
+            upper_right = min(area.shape[1], x + max(3 * w, round(.22 * height)))
+            upper = area[y - round(.019 * height):y, x:upper_right]
             white = white_pixels(upper)
             points = cv2.findNonZero(white)
             if points is None:
                 continue
             wx, _, ww, wh = cv2.boundingRect(points)
-            if not (wx <= .015 * height and 1.4 * w <= ww <= 2.8 * w and .005 * height <= wh <= .018 * height):
+            if not (wx <= .015 * height and .70 * w <= ww <= 2.8 * w and .005 * height <= wh <= .018 * height):
                 continue
-            remaining = self.reader.read("remaining", trim_line(lower, mask), minimum=.75)
-            if "剩余数" in remaining:
-                caption = self.reader.read("apex", trim_line(upper, white), minimum=.75)
-                if "组合包" in caption and "APEX" in caption.upper():
+            remaining = compact_text(self.reader.read("remaining", trim_line(lower, mask), minimum=.75))
+            if any(word in remaining for word in ("剩余数", "剩餘", "REMAINING")):
+                caption = compact_text(self.reader.read("apex", trim_line(upper, white), minimum=.75))
+                if "APEX" in caption and any(word in caption for word in ("组合包", "組合包", "PACK")):
                     return True
         return False
 
@@ -304,7 +344,8 @@ class PackScreenDetector:
         colored = cv2.inRange(hsv, (85, 80, 142), (165, 255, 255))
         gold = cv2.inRange(hsv, (16, 85, 155), (37, 255, 255))
         x0, x1 = round(.12 * height), round(.23 * height)
-        colored[:, x0:x1] |= gold[:, x0:x1]
+        gold_left, gold_right = round(.065 * height), round(.275 * height)
+        colored[:, gold_left:gold_right] |= gold[:, gold_left:gold_right]
         joined = cv2.dilate(colored, np.ones((3, round(.023 * height)), np.uint8))
         contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         event = UNKNOWN
@@ -314,15 +355,20 @@ class PackScreenDetector:
                 continue
             line = trim_line(area[y:y + h, x:x + w], colored[y:y + h, x:x + w])
             label = self.reader.read("type", line, minimum=.78, keep_spaces=True).strip(TYPE_EDGE_NOISE)
-            compact = "".join(label.split())
+            compact = compact_text(label)
             if compact in TYPE_NAMES:
                 return TYPE_NAMES[compact]
-            if (len(CHINESE_CHAR.findall(label)) < 2 or any(word in compact for word in TYPE_EXCLUSIONS)
-                    or PRICE_TEXT.search(compact)):
-                continue
             activity = ACTIVITY_TEXT.fullmatch(label)
+            name = activity["name"].strip(TYPE_EDGE_NOISE) if activity else label
+            if (len(CHINESE_CHAR.findall(name)) < 2 and len(ENGLISH_CHAR.findall(name)) < 4
+                    or any(word in compact for word in TYPE_EXCLUSIONS)
+                    or ENGLISH_CONTROLS.search(label) or PRICE_TEXT.search(compact)):
+                continue
             if activity:
-                return f"《Apex Legends》| {activity[1].strip(TYPE_EDGE_NOISE)}"
+                title = "Apex 英雄" if activity["game"] == "英雄" else "Apex Legends"
+                if activity["bracket"]:
+                    return f"《{title}》| {name}"
+                return f"{title} | {name}"
             if event == UNKNOWN:
                 event = label
         return event
@@ -335,28 +381,27 @@ class PackScreenDetector:
         width, depth = right - left, bottom - top
         label_row = frame[top + round(.28 * depth):top + round(.73 * depth),
                           left:right]
-        label_area = label_row[:, round(.24 * width):round(.79 * width)]
-        label = self.reader.read("open-button", trim_line(label_area, white_pixels(label_area)))
+        label_area = label_row[:, round(.17 * width):round(.83 * width)]
+        label = compact_text(self.reader.read("open-button", trim_line(label_area, white_pixels(label_area))))
         amount = OPEN_TEXT.fullmatch(label)
-        held = label == "按住打开"
+        held = label in HOLD_LABELS
         if button.orange and not amount:
             # The hold label moves right to leave room for the mouse and its progress ring.
-            label_area = label_row[:, round(.385 * width):round(.79 * width)]
-            label = self.reader.read("hold-button", trim_line(label_area, white_pixels(label_area)), minimum=.74)
-            held = held or (SequenceMatcher(None, label, "按住打开").ratio() >= .50
-                            and (label.startswith(("按", "一按")) or label.endswith("住打开"))
-                            and label.endswith("开"))
+            label_area = label_row[:, round(.34 * width):round(.85 * width)]
+            label = compact_text(self.reader.read("hold-button", trim_line(label_area, white_pixels(label_area)),
+                                                  minimum=.74))
+            held = held or matches_hold_label(label)
             center = (left + right) // 2
             row = frame[top - round(.81 * depth):top - round(.50 * depth),
-                        center - round(.055 * height):center + round(.087 * height)]
+                        center - round(.095 * height):center + round(.115 * height)]
             # Only the upgrade line carries a supported claim about quantity.
-            upgrade = HOLD_TEXT.fullmatch(self.reader.read("upgrade", trim_line(row, white_pixels(row, 158)),
-                                                           minimum=.82))
+            upgrade = HOLD_TEXT.fullmatch(compact_text(self.reader.read("upgrade", trim_line(row, white_pixels(row, 158)),
+                                                                       minimum=.82)))
             if upgrade:
                 amount = upgrade
                 held = True
         pack_type = self._pack_type(frame, button)
-        return Screen("chooser", int(amount[1]) if amount else None, pack_type, held,
+        return Screen("chooser", int(amount[1] or amount[2] or amount[3]) if amount else None, pack_type, held,
                       selection_changed=not button.orange and amount is None)
 
     def read(self, frame):

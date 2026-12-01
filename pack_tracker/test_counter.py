@@ -15,12 +15,14 @@ import numpy as np
 from pack_tracker.counter import Counter
 from pack_tracker.ledger import Ledger, SPARK_TYPES, is_spark_pack, normalize_pack_type
 from pack_tracker.replay import CHOOSER_INTERVAL, PROBE_INTERVAL, SAMPLE_INTERVAL, CaptureSession, run_replay
-from pack_tracker.vision import PackScreenDetector, Screen, UNKNOWN, find_button
+from pack_tracker.vision import Button, PackScreenDetector, Screen, UNKNOWN, find_button
 
 
 BLUE = "稀有"
 SELECTED = Screen("chooser", 6, BLUE, True)
 ACTIVITY = "《Apex Legends》| 哥斯拉"
+TRADITIONAL_ACTIVITY = "《Apex 英雄》| 哥吉拉"
+ENGLISH_ACTIVITY = "Apex Legends | Godzilla"
 ANIMATION = Screen("other")
 REWARDS = Screen("batch")
 
@@ -176,30 +178,88 @@ class VisionTests(unittest.TestCase):
             cv2.rectangle(frame, (x, 112), (x + 36, 157), (255, 255, 255), 4)
         cv2.line(frame, (0, 118), (8, 118), (255, 255, 255), 2)
         detector = PackScreenDetector()
-        for label, page in (("“组合包奖励", "batch"), ("并启组合包", "chooser"),
-                            ("商店组合包奖励", "other"), ("购买组合包", "other")):
+        for label, page in (
+            ("开启组合包", "chooser"), ("并启组合包", "chooser"), ("“组合包奖励", "batch"),
+            ("開啟組合包", "chooser"), ("開啟 Apex 組合包", "chooser"), ("組合包獎勵", "batch"),
+            ("12 - Open Apex Packs", "chooser"), ("Open Packs", "chooser"), ("Open Pack", "chooser"),
+            ("pack rewards", "batch"), ("Apex Pack Rewards", "batch"),
+            ("商店组合包奖励", "other"), ("购买组合包", "other"), ("購買組合包", "other"),
+            ("Store", "other"), ("Store Apex Pack Rewards", "other"),
+        ):
             with self.subTest(label=label), patch.object(detector.reader, "read", return_value=label) as read:
                 self.assertEqual(detector._title(frame, 0), page)
                 read.assert_called_once()
 
+    def test_wide_english_title_is_read_at_the_ultrawide_safe_offset(self):
+        detector = PackScreenDetector()
+        height, width = 1440, 3438
+        offset = (width - 2560) // 2
+        frame = np.zeros((height, width, 3), dtype=np.uint8)
+        for x in range(offset + 45, offset + 710, 31):
+            cv2.rectangle(frame, (x, 112), (x + 22, 158), (255, 255, 255), 3)
+        with patch.object(detector.reader, "read", return_value="APEX PACK REWARDS") as read:
+            self.assertEqual(detector.read(frame), Screen("batch"))
+            self.assertEqual(read.call_args.args[0], ("title", offset))
+            self.assertGreater(read.call_args.args[1].shape[1], .43 * height)
+
+    def test_english_title_and_single_reward_with_local_ocr(self):
+        detector = PackScreenDetector()
+        frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        for label, page in (("OPEN APEX PACKS", "chooser"), ("APEX PACK REWARDS", "batch"),
+                            ("STORE APEX PACK REWARDS", "other")):
+            with self.subTest(label=label):
+                frame.fill(0)
+                cv2.putText(frame, label, (90, 150), font, 2.0, (255, 255, 255), 4)
+                self.assertEqual(detector._title(frame, 0), page)
+        frame.fill(0)
+        cv2.putText(frame, "REMAINING", (1220, 1260), font, .86, (30, 100, 220), 2)
+        cv2.putText(frame, "APEX PACKS", (1220, 1238), font, .86, (255, 255, 255), 2)
+        self.assertEqual(detector.read(frame), Screen("single"))
+
+    def test_lobby_navigation_returns_outside_in_all_three_languages(self):
+        height, width = self.frame.shape[:2]
+        detector = PackScreenDetector()
+        for play, store, left_width, right_width, page in (
+            ("游玩", "商店", 69, 69, "outside"), ("遊玩", "商店", 70, 69, "outside"),
+            (" pLaY ", "sToRe", 47, 123, "outside"), ("PLAY", "REWARDS", 47, 123, "other"),
+        ):
+            with self.subTest(play=play, store=store):
+                frame = np.zeros_like(self.frame)
+                for offset, text_width in ((-.488, left_width), (.470, right_width)):
+                    x = width // 2 + round(offset * height) - text_width // 2
+                    cv2.rectangle(frame, (x, 35), (x + text_width - 1, 59), (255, 255, 255), -1)
+                labels = {("menu", "play"): play, ("menu", "store"): store}
+                with patch.object(detector.reader, "read", side_effect=lambda key, *_a, **_k: labels.get(key, "")):
+                    self.assertEqual(detector.read(frame), Screen(page))
+
     def test_single_reward_caption_with_one_to_three_digits(self):
         detector = PackScreenDetector()
-        for width, digit_count, caption_y in ((1920, 1, 1256), (2560, 2, 1234), (3438, 3, 1240)):
-            with self.subTest(width=width, digits=digit_count):
+        for width, digit_count, caption_y, remaining, caption, glyphs in (
+            (1920, 1, 1256, "剩余数", "APEX组合包", 3),
+            (2560, 2, 1234, "剩 餘 數", "Apex 組合包", 3),
+            (3438, 3, 1240, "剩余数", "APEX组合包", 3),
+            (2560, 2, 1234, "re maining", "Apex Packs", 9),
+        ):
+            with self.subTest(width=width, digits=digit_count, remaining=remaining):
                 frame = np.zeros((1440, width, 3), dtype=np.uint8)
                 x = width // 2 - 60 + 25 * digit_count
-                for offset in range(0, 63, 21):
-                    cv2.rectangle(frame, (x + offset, caption_y), (x + offset + 12, caption_y + 14),
+                glyph_step, glyph_width = (15, 10) if glyphs == 9 else (21, 13)
+                for offset in range(0, glyphs * glyph_step, glyph_step):
+                    cv2.rectangle(frame, (x + offset, caption_y), (x + offset + glyph_width - 1, caption_y + 14),
                                   (30, 100, 220), -1)
                 for offset in range(0, 144, 12):
                     cv2.rectangle(frame, (x + offset, caption_y - 22), (x + offset + 5, caption_y - 9),
                                   (245, 245, 245), -1)
                 cv2.putText(frame, "9" * digit_count, (x - 27 * digit_count - 14, caption_y + 10),
                             cv2.FONT_HERSHEY_SIMPLEX, 1.25, (30, 100, 220), 3)
-                labels = {"remaining": "剩余数", "apex": "APEX组合包"}
+                labels = {"remaining": remaining, "apex": caption}
                 with patch.object(detector.reader, "read", side_effect=lambda key, *_args, **_kw: labels[key]):
                     self.assertTrue(detector._single(frame))
-                    labels["apex"] = "购买组合包"
+                    for invalid in ("购买组合包", "APEX COINS", "PACKS"):
+                        labels["apex"] = invalid
+                        self.assertFalse(detector._single(frame))
+                    labels.update(remaining="PRICE", apex=caption)
                     self.assertFalse(detector._single(frame))
 
     def test_hovered_orange_button_reads_centered_single_selection(self):
@@ -212,15 +272,55 @@ class VisionTests(unittest.TestCase):
         row[:] = 0
         cv2.rectangle(row, (round(.29 * width), 4), (round(.65 * width), 24), (255, 255, 255), -1)
         detector = PackScreenDetector()
-        with patch.object(detector, "_pack_type", return_value=BLUE), patch.object(detector.reader, "read") as read:
-            read.side_effect = lambda _key, line, **_kw: "开启1个" if line.shape[1] > .34 * width else ""
-            self.assertEqual(detector._chooser(frame, replace(button, orange=True)), Screen("chooser", 1, BLUE))
-            self.assertEqual([call.args[0] for call in read.call_args_list], ["open-button"])
+        for label in ("开启 1 个", "open 1"):
+            with self.subTest(label=label), patch.object(detector, "_pack_type", return_value=BLUE), patch.object(
+                    detector.reader, "read") as read:
+                read.side_effect = lambda _key, line, **_kw: label if line.shape[1] > .34 * width else ""
+                self.assertEqual(detector._chooser(frame, replace(button, orange=True)), Screen("chooser", 1, BLUE))
+                self.assertEqual([call.args[0] for call in read.call_args_list], ["open-button"])
+
+    def test_chooser_reads_counts_and_rejects_prices_on_the_main_button(self):
+        detector = PackScreenDetector()
+        frame = np.zeros_like(self.frame)
+        button = Button(990, 1200, 1390, 1320, False)
+        cv2.rectangle(frame, (1070, 1250), (1310, 1270), (255, 255, 255), -1)
+        for label, quantity in (
+            ("开启 1 个", 1), ("開啟 5 個", 5), ("開啟 20", 20), ("OPEN 1", 1), ("Open 50 packs", 50),
+            ("75,000", None), ("50", None), ("OPEN 75,000 PACKS", None), ("OPEN 0", None),
+            ("OPEN 1000", None), ("BUY 50 PACKS", None),
+        ):
+            with self.subTest(label=label), patch.object(detector, "_pack_type", return_value=BLUE), patch.object(
+                    detector.reader, "read", side_effect=lambda _key, line: label if line.shape[1] == 241 else ""):
+                self.assertEqual(detector._chooser(frame, button),
+                                 Screen("chooser", quantity, BLUE, selection_changed=quantity is None))
+
+    def test_chooser_reads_multilingual_hold_label_and_upgrade_line(self):
+        detector = PackScreenDetector()
+        frame = np.zeros_like(self.frame)
+        button = Button(990, 1200, 1390, 1320, True)
+        cv2.rectangle(frame, (1130, 1250), (1320, 1270), (255, 255, 255), -1)
+        cv2.rectangle(frame, (1060, 1115), (1340, 1130), (255, 255, 255), -1)
+        for hold, upgrade, quantity in (
+            ("按住打开", "升级 50 个", 50), ("按住開啟", "升級 20 個", 20),
+            ("按住打開", "升級 30", 30), ("hold to open", "UPGRADE 50", 50),
+            ("HOLD TO OPEN", "upgrade 50 packs", 50), ("按餐開啟", "", None), ("HOLD T0 OPEN", "", None),
+            ("Hold to open", "", None),
+        ):
+            with self.subTest(hold=hold, upgrade=upgrade), patch.object(detector, "_pack_type", return_value=BLUE):
+                def read_label(key, line, **_options):
+                    if key == "hold-button" and line.shape[1] == 191:
+                        return hold
+                    if key == "upgrade" and line.shape[1] == 281:
+                        return upgrade
+                    return ""
+
+                with patch.object(detector.reader, "read", side_effect=read_label):
+                    self.assertEqual(detector._chooser(frame, button), Screen("chooser", quantity, BLUE, holding=True))
 
     def test_upgrade_reader_rejects_price_and_unlabelled_numbers(self):
         detector = PackScreenDetector()
         button = replace(find_button(self.frame), orange=True)
-        for price in ("75,000", "75000", "升级75000个", "50"):
+        for price in ("75,000", "75000", "升级75000个", "升級 75,000 個", "UPGRADE 75,000", "50"):
             with self.subTest(price=price), patch.object(detector.reader, "read") as read:
                 read.side_effect = lambda key, _line, **_options: {
                     "open-button": "", "hold-button": "按餐打开", "upgrade": price, "type": "稀有",
@@ -232,10 +332,22 @@ class VisionTests(unittest.TestCase):
         button = find_button(self.frame)
         for text, expected in (
             ("稀 有", BLUE), ("史诗", "史诗"), ("传说", "传说"),
+            ("R aRe", BLUE), ("史詩", "史诗"), ("ePIC", "史诗"), ("傳 說", "传说"),
+            ("傳說級", "传说"), ("legendary", "传说"),
             (" |  《ApexLegends》丨 哥斯拉 · ", ACTIVITY),
+            ("《ApexLegends》 哥斯拉", ACTIVITY),
+            ("《Apex 英雄》｜ 哥吉拉", TRADITIONAL_ACTIVITY), ("Apex Legends | Godzilla", ENGLISH_ACTIVITY),
+            ("· 星際活動 ·", "星際活動"), ("· Galactic  Anniversary ·", "Galactic  Anniversary"),
+            ("Threshold", "Threshold"),
             (" · 星际 活动！ ", "星际 活动"), ("星际活动 2026", "星际活动 2026"),
             ("75,000", UNKNOWN), ("金币 75,000", UNKNOWN), ("升级 50 个", UNKNOWN),
             ("开启 21 个", UNKNOWN), ("按住打开", UNKNOWN), ("心愿单", UNKNOWN), ("箱", UNKNOWN),
+            ("升級 50 個", UNKNOWN), ("開啟 50 個", UNKNOWN), ("願望清單", UNKNOWN),
+            ("價格", UNKNOWN), ("購買", UNKNOWN), ("剩餘", UNKNOWN), ("打開", UNKNOWN),
+            ("Open 50 Packs", UNKNOWN), ("HoldToOpen", UNKNOWN), ("Upgrade 50", UNKNOWN),
+            ("Wish List", UNKNOWN), ("PRICE", UNKNOWN), ("BUY", UNKNOWN), ("Remaining", UNKNOWN),
+            ("Packs", UNKNOWN), ("GetApexPacks", UNKNOWN), ("RESET", UNKNOWN), ("MAX", UNKNOWN),
+            ("Gold $75", UNKNOWN), ("50", UNKNOWN), ("ABC", UNKNOWN),
         ):
             with self.subTest(text=text), patch.object(detector.reader, "read", return_value=text):
                 self.assertEqual(detector._pack_type(self.frame, button), expected)
@@ -282,11 +394,21 @@ class CaptureSessionTests(unittest.TestCase):
 
 class LedgerTests(unittest.TestCase):
     def test_pack_type_normalization_and_spark_membership(self):
-        for name in ("稀有", " 普通（蓝色） ", "史诗（紫色）", "传说（金色）"):
-            self.assertTrue(is_spark_pack(name))
-        for text, expected in (("  ", UNKNOWN), (" 哥斯拉 ", "哥斯拉"), (ACTIVITY, ACTIVITY)):
-            self.assertEqual(normalize_pack_type(text), expected)
-            self.assertFalse(is_spark_pack(text))
+        for name, aliases in (
+            ("稀有", ("稀有", " 普通（蓝色） ", " Rare ", "r A r E")),
+            ("史诗", ("史诗", "史 詩", "史诗（紫色）", "Epic")),
+            ("传说", ("传说", "傳說", "傳 說 級", "传说（金色）", " LEGENDARY ")),
+        ):
+            for alias in aliases:
+                with self.subTest(alias=alias):
+                    self.assertEqual(normalize_pack_type(alias), name)
+                    self.assertTrue(is_spark_pack(alias))
+        for text, expected in (("  ", UNKNOWN), (" 哥斯拉 ", "哥斯拉"), (ACTIVITY, ACTIVITY),
+                               (TRADITIONAL_ACTIVITY, TRADITIONAL_ACTIVITY), (ENGLISH_ACTIVITY, ENGLISH_ACTIVITY),
+                               (" Galactic  Anniversary ", "Galactic  Anniversary")):
+            with self.subTest(text=text):
+                self.assertEqual(normalize_pack_type(text), expected)
+                self.assertFalse(is_spark_pack(text))
 
     def test_type_counts_accumulate_and_keep_events_separate(self):
         with tempfile.TemporaryDirectory() as folder, closing(Ledger(Path(folder) / "history.sqlite3")) as ledger:
@@ -306,6 +428,22 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(ledger.spark_total(), 138)
             self.assertEqual(ledger.list()[1]["pack_type"], UNKNOWN)
 
+    def test_localized_add_and_confirm_merge_standard_types_and_keep_activity_names(self):
+        with tempfile.TemporaryDirectory() as folder, closing(Ledger(Path(folder) / "history.sqlite3")) as ledger:
+            for names in (("稀有", "Rare"), ("史诗", "史詩", "Epic"), ("传说", "傳說", "傳說級", "Legendary"),
+                          (ACTIVITY,), (TRADITIONAL_ACTIVITY,), (ENGLISH_ACTIVITY,)):
+                for alias in names:
+                    ledger.add(1, alias, "已确认")
+                    ledger.add(None, alias, "数量待补")
+                    pending = ledger.list()[0]
+                    self.assertEqual(pending["pack_type"], names[0])
+                    ledger.confirm(pending["id"], 2)
+            self.assertEqual({row["pack_type"]: (row["count"], row["is_spark"]) for row in ledger.type_counts()}, {
+                "稀有": (6, 1), "史诗": (9, 1), "传说": (12, 1),
+                ACTIVITY: (3, 0), TRADITIONAL_ACTIVITY: (3, 0), ENGLISH_ACTIVITY: (3, 0),
+            })
+            self.assertEqual(ledger.spark_total(), 27)
+
     def test_legacy_counts_backfill_once_and_merge_normalized_names(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "history.sqlite3"
@@ -313,8 +451,8 @@ class LedgerTests(unittest.TestCase):
                 old.execute("""CREATE TABLE entries(id INTEGER PRIMARY KEY, created_at TEXT, quantity INTEGER,
                                pack_type TEXT, reason TEXT)""")
                 old.executemany("INSERT INTO entries (created_at, quantity, pack_type, reason) VALUES ('old', ?, ?, '旧账本')",
-                                [(50, "普通（蓝色）"), (21, " 稀有 "), (3, "史诗（紫色）"),
-                                 (4, "传说（金色）"), (2, "活动（哥斯拉）"), (None, "史诗（紫色）")])
+                                [(50, "普通（蓝色）"), (21, " Rare "), (3, "史詩"), (4, "傳說級"),
+                                 (2, "活动（哥斯拉）"), (None, " Epic ")])
 
             for _ in range(2):
                 with closing(Ledger(path)) as ledger:
@@ -323,8 +461,25 @@ class LedgerTests(unittest.TestCase):
                                      [(BLUE, 71, 1), ("史诗", 3, 1), ("传说", 4, 1), ("活动（哥斯拉）", 2, 0)])
                     self.assertEqual(ledger.spark_total(), 78)
             with closing(Ledger(path)) as ledger:
+                self.assertEqual(ledger.list()[0]["pack_type"], "史诗")
                 ledger.confirm(ledger.list()[0]["id"], 2)
                 self.assertEqual(ledger.spark_total(), 80)
+
+    def test_existing_summary_migrates_localized_aliases_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "history.sqlite3"
+            with closing(Ledger(path)) as old:
+                old.add(3, BLUE, "已确认")
+                with old.db:
+                    old.db.execute("INSERT INTO pack_type_counts VALUES (' RARE ', 5, 0, '2025-01-01')")
+                    old.db.execute("INSERT INTO entries (created_at, quantity, pack_type, reason) "
+                                   "VALUES ('2025-01-01', 5, ' RARE ', '已确认')")
+            for _ in range(2):
+                with closing(Ledger(path)) as ledger:
+                    self.assertEqual([row["pack_type"] for row in ledger.list()], [BLUE, BLUE])
+                    self.assertEqual([(row["pack_type"], row["count"], row["is_spark"])
+                                      for row in ledger.type_counts()], [(BLUE, 8, 1)])
+                    self.assertEqual(ledger.spark_total(), 8)
 
     def test_confirm_updates_summary_once_and_rolls_back_on_failure(self):
         with tempfile.TemporaryDirectory() as folder:
