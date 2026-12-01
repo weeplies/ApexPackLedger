@@ -1,0 +1,92 @@
+ApexPackLedger Non-Commercial Software License (v1.0)
+ApexPackLedger 非商业使用软件许可协议（v1.0）
+
+Copyright (c) 2026 weeplies
+Contact: lelegeleweeply@gmail.com
+Repository: https://github.com/weeplies/ApexPackLedger
+
+========================================================================
+中文条款（与下方英文条款具有同等效力）
+========================================================================
+
+本软件（包括本仓库中的全部源代码、文档、测试报告及编译发布的独立可执行程序 ApexPackLedger.exe，统称“本软件”）依据以下条款授权：
+
+1. 允许的权利（免费使用与修改）
+   在遵守本协议全部条件的前提下，作者授予您全球性、免版税、不可转让、非排他性的许可，允许您：
+   (a) 下载、安装并运行本软件用于个人学习、研究与非商业性日常使用；
+   (b) 复制、阅读、修改、二次开发本软件的源代码，或基于本软件创建衍生作品；
+   (c) 在非商业前提下分发本软件或您修改后的衍生作品。
+
+2. 必须遵守的条件
+   (a) 保留署名：在任何复制、修改或再分发版本中，必须完整保留原作者版权声明（Copyright (c) 2026 weeplies）、本许可证全文以及原仓库链接；
+   (b) 注明改动：若您修改了本软件并对外分发，需明确说明所做的修改，且不得暗示原作者为您的修改版本背书；
+   (c) 相同方式共享：任何对外分发的衍生作品同样必须遵守“非商业使用”限制，不得转为闭源收费或商业产品。
+
+3. 明确禁止的行为（禁止任何形式的商业用途）
+   未经作者事先书面授权，严禁将本软件或其任何部分（含修改后的衍生版本、打包后的 EXE）用于任何直接或间接的商业用途，包括但不限于：
+   (a) 直接或变相出售、倒卖、转售、出租、设置卡密/激活码收费，或在闲鱼、淘宝、拼多多、爱发电、付费群等平台进行付费分发；
+   (b) 集成到任何收费软件、付费工具箱、商业插件、SaaS 服务或企业内部商业产品中；
+   (c) 用于商业代练、收费陪玩、商业工作室批量运营、付费会员专属福利，或作为商业广告/引流变现工具。
+   如需商业授权，请联系作者（lelegeleweeply@gmail.com）另行协商并获取书面许可。
+
+4. 第三方组件与商标声明
+   (a) 本软件所依赖的第三方开源组件（如 RapidOCR、ONNX Runtime、OpenCV、Pillow 等）各自保留其原有开源许可证；
+   (b) Apex Legends 及其相关名称、图标与游戏界面素材归 Electronic Arts Inc. 及 Respawn Entertainment 所有。本软件为纯本地、非官方的独立社区工具，不读取或修改游戏内存，与官方无任何关联。
+
+5. 免责声明
+   本软件按“现状（AS IS）”提供，不附带任何明示或暗示的担保（包括但不限于适销性、特定用途适用性及非侵权性担保）。在任何情况下，作者均不对因使用或无法使用本软件所导致的任何直接、间接、偶然或后果性损失承担责任。
+
+========================================================================
+English Terms
+========================================================================
+
+This software (including all source code, documentation, reports, and
+compiled binaries such as ApexPackLedger.exe, collectively the "Software")
+is licensed under the following terms:
+
+1. Permitted Use (Non-Commercial Use & Modification)
+   Subject to the conditions below, you are granted a worldwide,
+   royalty-free, non-exclusive, non-transferable license to:
+   (a) download, install, and run the Software for personal, educational,
+       research, or other non-commercial purposes;
+   (b) copy, study, modify, and create derivative works from the Software;
+   (c) redistribute the Software or derivative works strictly for
+       non-commercial purposes.
+
+2. Conditions
+   (a) Attribution: You must retain the original copyright notice
+       ("Copyright (c) 2026 weeplies"), this full license text, and a
+       link to the original repository in all copies or derivative works.
+   (b) Notice of Changes: If you distribute modified versions, you must
+       clearly indicate what changes were made and must not imply
+       endorsement by the original author.
+   (c) Share-Alike Non-Commercial: Any distributed derivative work must
+       remain non-commercial and subject to the same non-commercial
+       restriction.
+
+3. Prohibited Commercial Use
+   Without prior written permission from the copyright holder, you may NOT
+   use the Software or any derivative work for any direct or indirect
+   commercial purpose, including but not limited to:
+   (a) selling, reselling, renting, paywalling, or distributing via paid
+       keys/memberships or marketplaces;
+   (b) bundling into paid software, commercial toolkits, plugins, SaaS
+       offerings, or commercial internal products;
+   (c) using it for paid boosting, paid coaching/companion perks, or
+       commercial advertising/monetization funnels.
+   For commercial licensing inquiries, please contact:
+   lelegeleweeply@gmail.com
+
+4. Third-Party Components & Trademarks
+   (a) Third-party libraries (RapidOCR, ONNX Runtime, OpenCV, Pillow,
+       etc.) remain governed by their respective open-source licenses.
+   (b) Apex Legends and related assets are trademarks of Electronic Arts
+       Inc. / Respawn Entertainment. This is an independent, unofficial,
+       offline community tool and is not affiliated with EA or Respawn.
+
+5. Disclaimer of Warranty & Limitation of Liability
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+   CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM, OUT OF, OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.

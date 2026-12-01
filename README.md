@@ -90,3 +90,12 @@ pyinstaller --noconfirm pack_tracker\ApexPackLedger.spec
 | `pack_tracker/ApexPackLedger.spec` | PyInstaller 单文件打包配置 |
 | `pack_tracker/test_counter.py` | 多分辨率、三语识别、动态箱型、火花统计、状态机与桌面 UI 回归单元测试 |
 | `client/` | Evo 暗色主题、Win32 前台窗口抓取、纯离线本地凭证查看器 |
+
+## 许可证与使用条款
+
+本项目采用 **[ApexPackLedger 非商业使用软件许可协议（LICENSE）](LICENSE)** 发布：
+
+- ✅ **允许**：个人免费使用、学习研究、Fork、修改源码与非商业分享；
+- ⚠️ **条件**：需保留原作者署名（`weeplies`）与本许可证全文，修改后对外分发需注明改动且同样保持非商业；
+- ❌ **禁止商用**：严禁倒卖、打包收费、卡密激活、集成进付费工具/会员福利或用于任何直接/间接商业变现；如需商业授权，请联系：`lelegeleweeply@gmail.com`。
+- 📌 **声明**：本工具为纯本地离线社区工具，不读取/不修改游戏内存，与 Electronic Arts / Respawn Entertainment 无任何关联。
