@@ -6,7 +6,7 @@ import webbrowser
 
 from appearance import FONT, MUTED, SIDEBAR
 
-VERSION = "1.0.16"
+VERSION = "1.1.0"
 RELEASES_URL = os.environ.get("APEX_RELEASES_URL", "https://github.com/weeplies/ApexPackLedger/releases")
 
 

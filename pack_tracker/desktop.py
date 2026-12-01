@@ -11,7 +11,9 @@ from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
 from time import monotonic
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, font, messagebox, simpledialog, ttk
+
+from PIL import ImageTk
 
 import sys
 
@@ -19,20 +21,19 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from appearance import (
-    ACCENT, BACKGROUND, BLUE_TILE, FONT, INK, LINE, MUTED, NUMBERS, PAPER, PINK_TILE, SIDEBAR, STRIPE, WARN,
-    Card, configure_style, icon_image, monitor_indicator, set_window_icon, site_brand, surface_label,
-    table_scrollbars,
+    ACCENT, BACKGROUND, BLUE, BLUE_TILE, FONT, INK, LINE, MUTED, NUMBERS, PAPER, PINK, PINK_TILE,
+    PURPLE, SIDEBAR, SOFT, STRIPE, WARN, Card, FlowFrame, configure_style, icon_image, monitor_indicator,
+    rounded_image, set_window_icon, site_brand, surface_label, table_scrollbars,
 )
 from capture import acquire_instance, enable_dpi_awareness, foreground_apex_window, grab_client, release_instance
 from app_update import update_button
-from pack_tracker.ledger import Ledger
+from pack_tracker.ledger import Ledger, SPARK_TYPES, UNKNOWN
 from pack_receipts import PackReceipts
-from screenshot_codec import compressed
 
 TITLE = "Apex 开箱计数器"
-PROBE_INTERVAL = 0.30
-REWARD_SETTLE_SECONDS = 0.55
 SCREENSHOTS = {"quantity_screenshot_id": "开箱数量", "screenshot_id": "开箱奖励"}
+SPARK_GOLD = "#E5B94A"
+TYPE_COLORS = dict(zip(SPARK_TYPES, (BLUE, PURPLE, SPARK_GOLD)))
 
 
 def data_dir():
@@ -49,6 +50,64 @@ def singleton():
 def timestamp(seconds):
     millis = round(seconds * 1000)
     return f"{millis // 60000:02d}:{millis % 60000 / 1000:06.3f}"
+
+
+class Pill(tk.Canvas):
+    def __init__(self, parent, name, count, color, scale):
+        super().__init__(parent, background=PAPER, highlightthickness=0)
+        self.inset = round(10 * scale)
+        self.dot_size = max(3, round(6 * scale))
+        self.line_padding = round(4 * scale)
+        text_font = font.Font(root=self, font=(FONT, 9))
+        count_font = font.Font(root=self, font=(NUMBERS, 11, "bold"))
+        count_text = f"{count:,}"
+        self.label_left = 2 * self.inset + self.dot_size
+        self.count_width = count_font.measure(count_text)
+        self.text_space = self.label_left + self.count_width + 2 * self.inset + 2
+        self.preferred_width = self.text_space + text_font.measure(name)
+        self.backdrop = self.create_image(0, 0, anchor="nw")
+        self.dot = self.create_oval(0, 0, 0, 0, fill=color, outline="")
+        self.label = self.create_text(0, 0, anchor="w", text=name, font=text_font, fill=INK)
+        self.count = self.create_text(0, 0, anchor="e", text=count_text, font=count_font, fill=color)
+        self.fonts = text_font, count_font
+        self.fit(self.preferred_width)
+        self.bind("<Configure>", self.redraw)
+
+    def fit(self, available_width):
+        width = min(self.preferred_width, available_width)
+        self.itemconfigure(self.label, width=max(1, width - self.text_space))
+        _, top, _, bottom = self.bbox(self.label)
+        height = max(bottom - top, self.fonts[1].metrics("linespace")) + 2 * self.line_padding
+        if (width, height) != (int(self.cget("width")), int(self.cget("height"))):
+            self.configure(width=width, height=height)
+
+    def redraw(self, event):
+        width, height = event.width, event.height
+        middle = height // 2
+        radius = min(height // 2, 13)
+        self.bitmap = ImageTk.PhotoImage(rounded_image(width, height, radius, SOFT, LINE), master=self)
+        self.itemconfigure(self.backdrop, image=self.bitmap)
+        top = middle - self.dot_size // 2
+        self.coords(self.dot, self.inset, top, self.inset + self.dot_size, top + self.dot_size)
+        self.coords(self.label, self.label_left, middle)
+        self.coords(self.count, width - self.inset, middle)
+
+
+class PackTypeFlow(FlowFrame):
+    """Wrap long labels before the flow measures each row."""
+
+    def __init__(self, parent, gap, on_reflow):
+        self.on_reflow = on_reflow
+        super().__init__(parent, gap, background=PAPER)
+
+    def reflow(self, _event=None):
+        width = self.winfo_width()
+        if width <= 1:
+            return
+        for pill in self.items:
+            pill.fit(width)
+        super().reflow()
+        self.on_reflow()
 
 
 class Desktop:
@@ -73,7 +132,10 @@ class Desktop:
         self.monitor_state = tk.StringVar(value="暂停")
         self.baseline = tk.StringVar()
         self.total = total_var if total_var is not None else tk.StringVar(value="0")
+        self.spark_total = tk.StringVar(master=root, value="0")
         self.pending = tk.StringVar(value="0")
+        self.shown_type_counts = ()
+        self.compact = False
         self._build()
         self.refresh()
         self.timer = root.after(70, self.poll)
@@ -120,7 +182,7 @@ class Desktop:
 
     def _build_body(self, body, scale):
         body.columnconfigure(0, weight=1)
-        body.rowconfigure(3, weight=1)
+        body.rowconfigure(4, weight=1)
         header = ttk.Frame(body)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         self.live_button = ttk.Checkbutton(header, text="  本机开箱自动识别", variable=self.live_enabled,
@@ -131,27 +193,57 @@ class Desktop:
 
         facts = ttk.Frame(body)
         facts.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        self.fact_cards = []
+        for spacer in (1, 3):
+            facts.columnconfigure(spacer, minsize=round(9 * scale))
         for col, (caption, amount, color, symbol, tile) in enumerate((
                 ("已开箱数量", self.total, ACCENT, "pack", BLUE_TILE),
+                ("火花计数器", self.spark_total, SPARK_GOLD, "bolt", "#322A1C"),
                 ("待确认批次", self.pending, WARN, "records", PINK_TILE))):
-            facts.columnconfigure(col, weight=1, uniform="metrics")
+            facts.columnconfigure(2 * col, weight=1, uniform="metrics")
             card = Card(facts, height=round(64 * scale), padding=round(7 * scale))
-            card.grid(row=0, column=col, sticky="ew", padx=(0, 9) if col == 0 else 0)
+            card.grid(row=0, column=2 * col, sticky="ew")
             image = icon_image(card.body, symbol, color, size=round(22 * scale), fill=tile)
             icon = surface_label(card.body, image=image)
             icon.image = image
-            icon.pack(side="right")
-            surface_label(card.body, caption, color=MUTED, size=9).pack(anchor="w")
+            label = surface_label(card.body, caption, color=MUTED, size=9)
             value = surface_label(card.body, textvariable=amount, color=INK if col == 0 else color)
             value.configure(font=(NUMBERS, 21, "bold"))
-            value.pack(anchor="w")
+            card.body.columnconfigure(0, weight=1)
+            card.body.rowconfigure((0, 1), weight=1)
+            label.grid(row=0, column=0, sticky="sw")
+            value.grid(row=1, column=0, sticky="nw")
+            icon.grid(row=0, column=1, rowspan=2, sticky="e")
+            self.fact_cards.append((card, label, value, icon))
 
         status = ttk.Label(body, textvariable=self.status, style="Status.TLabel", anchor="w", justify="left")
         status.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         status.bind("<Configure>", lambda event: status.configure(wraplength=max(100, event.width - 20)))
 
+        self.type_scale = scale
+        self.type_gap = round(6 * scale)
+        self.type_card = Card(body, height=1, padding=round(8 * scale))
+        self.type_card.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+        self.type_heading = surface_label(self.type_card.body, "箱型分类统计", size=10, bold=True)
+        self.type_heading.pack(anchor="w", pady=(0, self.type_gap))
+        self.type_viewport = tk.Frame(self.type_card.body, background=PAPER)
+        self.type_viewport.pack(fill="x")
+        self.type_viewport.columnconfigure(0, weight=1)
+        self.type_view = tk.Canvas(self.type_viewport, width=1, height=1, background=PAPER,
+                                   highlightthickness=0, yscrollincrement=max(1, round(12 * scale)))
+        self.type_view.grid(row=0, column=0, sticky="ew")
+        self.type_scroll = ttk.Scrollbar(self.type_viewport, orient="vertical", command=self.type_view.yview)
+        self.type_view.configure(yscrollcommand=self.type_scroll.set)
+        self.type_flow = PackTypeFlow(self.type_view, self.type_gap, self.resize_type_card)
+        self.type_window = self.type_view.create_window(0, 0, window=self.type_flow, anchor="nw")
+        self.type_view.bind("<Configure>", lambda event: self.type_view.itemconfigure(
+            self.type_window, width=event.width))
+        self.type_view.bind("<MouseWheel>", self.scroll_types)
+        self.type_flow.bind("<MouseWheel>", self.scroll_types)
+        self.resize_type_card()
+
         card = Card(body, height=1, padding=6)
-        card.grid(row=3, column=0, sticky="nsew")
+        card.grid(row=4, column=0, sticky="nsew")
         card.body.columnconfigure(0, weight=1)
         card.body.rowconfigure(1, weight=1)
         heading = tk.Frame(card.body, background=PAPER)
@@ -159,11 +251,11 @@ class Desktop:
         surface_label(heading, "批次记录", size=10, bold=True).pack(side="left")
         surface_label(heading, textvariable=self.baseline, color=MUTED, size=8).pack(side="right")
         self.table = self.make_table(card.body, ("时间", "数量", "类型", "记录依据", "截图"),
-                                     (144, 55, 100, 190, 95), row=1)
+                                     (132, 52, 165, 155, 80), row=1)
         self.table.bind("<<TreeviewSelect>>", lambda _event: self.selection())
         self.empty = surface_label(card.body, "尚无开箱记录", color=MUTED)
         actions = ttk.Frame(body)
-        actions.grid(row=4, column=0, sticky="ew", pady=(5, 0))
+        actions.grid(row=5, column=0, sticky="ew", pady=(5, 0))
         self.image_buttons = {}
         for field, label in SCREENSHOTS.items():
             button = ttk.Button(actions, text=label + "图", command=lambda key=field: self.open_receipt(key))
@@ -175,6 +267,72 @@ class Desktop:
         self.dismiss_button.pack(side="right")
         self.confirm_button = ttk.Button(actions, text="补填数量", command=self.confirm)
         self.confirm_button.pack(side="right", padx=(0, 8))
+        if self.panel is not None:
+            body.bind("<Configure>", self.fit_body, add="+")
+
+    def fit_body(self, event):
+        compact = event.height < round(320 * self.type_scale)
+        if compact == self.compact:
+            return
+        self.compact = compact
+        for card, label, value, icon in self.fact_cards:
+            card.configure(height=round((42 if compact else 64) * self.type_scale))
+            card.body.rowconfigure(1, weight=0 if compact else 1)
+            label.grid_configure(sticky="w" if compact else "sw")
+            value.configure(font=(NUMBERS, 18 if compact else 21, "bold"))
+            if compact:
+                icon.grid_remove()
+                value.grid_configure(row=0, column=1, sticky="e")
+            else:
+                value.grid_configure(row=1, column=0, sticky="nw")
+                icon.grid()
+        self.type_heading.pack_forget()
+        self.type_viewport.pack_forget()
+        if compact:
+            self.type_heading.pack(side="left", padx=(0, self.type_gap))
+            self.type_viewport.pack(side="left", fill="x", expand=True)
+        else:
+            self.type_heading.pack(anchor="w", pady=(0, self.type_gap))
+            self.type_viewport.pack(fill="x")
+        self.resize_type_card()
+
+    def resize_type_card(self):
+        heading = self.type_heading.winfo_reqheight()
+        flow = self.type_flow.winfo_reqheight()
+        visible = min(flow, round((36 if self.compact else 108) * self.type_scale))
+        if int(self.type_view.cget("height")) != visible:
+            self.type_view.configure(height=visible)
+        self.type_view.configure(scrollregion=(0, 0, self.type_view.winfo_width(), flow))
+        if visible < flow:
+            self.type_scroll.grid(row=0, column=1, sticky="ns", padx=(self.type_gap, 0))
+        else:
+            self.type_scroll.grid_remove()
+            self.type_view.yview_moveto(0)
+        content = max(heading, visible) if self.compact else heading + self.type_gap + visible
+        height = content + 2 * self.type_card.padding
+        if int(self.type_card.cget("height")) != height:
+            self.type_card.configure(height=height)
+
+    def scroll_types(self, event):
+        if self.type_scroll.winfo_ismapped() and event.delta:
+            units = max(1, round(abs(event.delta) / 40))
+            self.type_view.yview_scroll(-units if event.delta > 0 else units, "units")
+            return "break"
+
+    def refresh_type_counts(self):
+        counts = {name: 0 for name in SPARK_TYPES}
+        counts.update((row["pack_type"], row["count"]) for row in self.db.type_counts())
+        items = tuple(counts.items())
+        if items != self.shown_type_counts:
+            self.shown_type_counts = items
+            for pill in self.type_flow.items:
+                pill.destroy()
+            pills = [Pill(self.type_flow, name, count,
+                          TYPE_COLORS.get(name, MUTED if name == UNKNOWN else PINK), self.type_scale)
+                     for name, count in items]
+            for pill in pills:
+                pill.bind("<MouseWheel>", self.scroll_types)
+            self.type_flow.arrange(*pills)
 
     @staticmethod
     def make_table(parent, columns, widths, *, row):
@@ -194,6 +352,8 @@ class Desktop:
         self.rows = {str(row["id"]): row for row in rows}
         if self.on_change is None:
             self.total.set(f"{sum(row['quantity'] or 0 for row in rows):,}")
+        self.spark_total.set(f"{self.db.spark_total():,}")
+        self.refresh_type_counts()
         self.pending.set(f"{sum(row['quantity'] is None for row in rows):,}")
         baseline = self.db.reset_baseline()
         self.baseline.set(f"已设置重置基线 · {baseline:,} 个" if baseline is not None else "")
@@ -241,7 +401,7 @@ class Desktop:
     def manual(self):
         amount = self.ask_quantity()
         if amount is not None:
-            self.store(lambda: self.db.add(amount, "未识别类型", "手动补记"))
+            self.store(lambda: self.db.add(amount, UNKNOWN, "手动补记"))
 
     def confirm(self):
         row = self.selected()
@@ -343,92 +503,78 @@ class Desktop:
 
     def live(self):
         from pack_tracker.counter import Counter
-        from pack_tracker.vision import PackScreenDetector
-        from pack_tracker.replay import SAMPLE_INTERVAL
+        from pack_tracker.replay import CaptureSession, PROBE_INTERVAL, encode_receipt
         import cv2
         import numpy as np
 
         cv2.setNumThreads(1)
-        detector = PackScreenDetector()
         if self.counter is None:
             self.counter = Counter()
         self.counter.interrupt()
         last_status = None
+        last_capture = None
         active = False
-        pending = quantity_frame = reward_frame = None
 
-        def save_pending():
-            nonlocal pending, quantity_frame, reward_frame
-            if pending is not None:
-                self.events.put(("entry", (pending, self.encode_receipt(reward_frame),
-                                            self.encode_receipt(quantity_frame))))
-                pending = quantity_frame = reward_frame = None
+        def encode(image):
+            try:
+                return encode_receipt(image)
+            except (OSError, ValueError) as exc:
+                self.log.warning("开箱截图压缩失败 %s", exc)
+                return None
+
+        def save(entry, reward, quantity):
+            self.events.put(("entry", (entry, encode(reward), encode(quantity))))
+
+        session = CaptureSession(save, counter=self.counter)
 
         try:
             while not self.stop.is_set():
                 started = monotonic()
                 hwnd = foreground_apex_window(allow_title=True)
-                screen = None
-                blank = False
+                image = None
                 if hwnd:
                     try:
                         image = grab_client(hwnd)
                     except (OSError, ValueError):
                         image = None
-                    if image is not None and foreground_apex_window(allow_title=True) == hwnd:
-                        blank = image.resize((64, 36)).convert("L").getextrema()[1] <= 16
-                        captured_at = monotonic()
-                        screen = detector.read(cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR))
+                    if image is not None and foreground_apex_window(allow_title=True) != hwnd:
+                        image = None
 
-                if pending is not None:
-                    same_page = screen is not None and hwnd == self.target and screen.page == pending.kind
-                    if same_page:
-                        reward_frame = image
-                    if not same_page or captured_at - pending.at >= REWARD_SETTLE_SECONDS:
-                        save_pending()
-
-                interval = PROBE_INTERVAL
-                if screen is None:
+                if image is None:
                     if active:
-                        self.counter.interrupt()
+                        session.interrupt()
                     active = False
+                    last_capture = None
                     status = "等待 Apex 进入前台…" if hwnd is None else "等待可读取的游戏画面…"
                 else:
+                    captured_at = monotonic()
                     active = True
                     if self.target != hwnd:
+                        session.interrupt()
                         self.target = hwnd
-                        self.counter = Counter()
-                    if screen.page != "other" or self.counter.chooser or self.counter.transition is not None:
-                        interval = SAMPLE_INTERVAL
-                    entry = self.counter.observe(screen, captured_at, image)
+                        self.counter = session.counter = Counter()
+                        last_capture = None
+                    frame = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+                    screen, _, elapsed = session.read(frame, captured_at, image)
+                    if session.interval != PROBE_INTERVAL:
+                        gap = "-" if last_capture is None else f"{(captured_at - last_capture) * 1000:.1f}"
+                        self.log.info("采样 页面=%s 间隔毫秒=%s 识别毫秒=%.1f", screen.page, gap, elapsed)
+                    last_capture = captured_at
                     if screen.page == "chooser":
                         status = f"开箱页 · 已读 {screen.quantity} 个" if screen.quantity else "开箱页 · 等待数量清晰"
                     elif screen.page in ("single", "batch"):
                         status = "已识别奖励画面。"
                     else:
+                        blank = image.resize((64, 36)).convert("L").getextrema()[1] <= 16
                         status = "抓到黑屏；持续黑屏时请切换到无边框窗口。" if blank else "已抓到游戏画面，等待开箱页。"
                     status = f"{image.width}×{image.height} · {status}"
-                    if entry is not None:
-                        pending = entry
-                        quantity_frame = self.counter.quantity_frame
-                        self.counter.quantity_frame = None
-                        reward_frame = image
                 if status != last_status:
                     self.log.info(status)
                     self.events.put(("live_status", ("运行" if active else "等待", status)))
                     last_status = status
-                self.stop.wait(max(0, interval - (monotonic() - started)))
+                self.stop.wait(max(0, session.interval - (monotonic() - started)))
         finally:
-            save_pending()
-            self.counter.quantity_frame = None
-
-    def encode_receipt(self, image):
-        if image is not None:
-            try:
-                return compressed(image)
-            except (OSError, ValueError) as exc:
-                self.log.warning("开箱截图压缩失败 %s", exc)
-        return None
+            session.interrupt()
 
     def replay(self, paths):
         from pack_tracker.replay import run_replay
@@ -461,7 +607,7 @@ class Desktop:
         ttk.Label(pane, text=f"回放计数 {total} 个 · {len(entries)} 批 · {pending} 批待补",
                   font=(FONT, 13, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 11))
         table = self.make_table(pane, ("视频", "结果时间", "数量", "类型", "识别说明"),
-                                (215, 75, 60, 100, 175), row=1)
+                                (190, 72, 52, 155, 156), row=1)
         row_index = 0
         for name, batches in results:
             for entry in batches:
@@ -550,18 +696,50 @@ class Desktop:
 def main():
     parser = argparse.ArgumentParser(description=TITLE)
     parser.add_argument("--replay", nargs="+", help="用同一套识别规则回放视频并输出批次")
+    parser.add_argument("--realtime", action="store_true", help="按单调时钟以原速采样 --replay 视频")
+    parser.add_argument("--metrics", action="store_true", help="在回放报告中包含耗时和采样统计")
+    parser.add_argument("--ledger-dir", type=Path, help="新建目录，为每段回放保存独立账本和双截图")
     parser.add_argument("--output", type=Path, help="保存回放结果 JSON")
     args = parser.parse_args()
+    if not args.replay and (args.realtime or args.metrics or args.ledger_dir):
+        parser.error("--realtime、--metrics 和 --ledger-dir 需要 --replay。")
     if args.replay:
         import cv2
-        from pack_tracker.replay import run_replay
+        from pack_tracker.replay import encode_receipt, run_replay
         cv2.setNumThreads(1)
-        result = json.dumps([{"file": Path(path).name, "batches": [asdict(event) for event in run_replay(path)]}
-                             for path in args.replay], ensure_ascii=False, indent=2)
-        if args.output:
-            args.output.write_text(result + "\n", encoding="utf-8")
-        else:
-            print(result)
+        if args.ledger_dir:
+            args.ledger_dir.mkdir(parents=True)
+        reports = []
+        for index, path in enumerate(args.replay, 1):
+            report = {"file": Path(path).name}
+            metrics = {} if args.metrics or args.realtime else None
+            ledger = None
+
+            def save(entry, reward, quantity):
+                ledger.add(entry.quantity, entry.pack_type, entry.reason,
+                           encode_receipt(reward), encode_receipt(quantity))
+
+            try:
+                if args.ledger_dir:
+                    ledger_path = args.ledger_dir / str(index) / "history.sqlite3"
+                    ledger = Ledger(ledger_path)
+                    report["ledger"] = f"{index}/history.sqlite3"
+                entries = run_replay(path, realtime=args.realtime, metrics=metrics,
+                                     save=save if ledger else None)
+                report["batches"] = [asdict(entry) for entry in entries]
+                if ledger:
+                    for batch, row in zip(report["batches"], reversed(ledger.list()), strict=True):
+                        batch.update(screenshot_id=row["screenshot_id"], quantity_screenshot_id=row["quantity_screenshot_id"])
+                if metrics is not None:
+                    report["metrics"] = metrics
+                reports.append(report)
+            finally:
+                if ledger:
+                    ledger.close()
+            if args.output:
+                args.output.write_text(json.dumps(reports, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if not args.output:
+            print(json.dumps(reports, ensure_ascii=False, indent=2))
         return
     enable_dpi_awareness()
     handle = singleton()

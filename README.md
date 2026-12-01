@@ -1,16 +1,21 @@
 # ApexPackLedger — Apex Legends 自动开箱计数器
 
-一款专为 **Apex Legends（简体中文界面）** 打造的 Windows 轻量级纯本地自动开箱计数器，采用 **边缘指纹模板匹配 + RapidOCR（PP-OCRv6）局部识别 + 防误计状态机**，全程 **100% 离线运行**、不修改游戏内存、不上传任何隐私数据。
+一款专为 **Apex Legends（简体中文界面）** 打造的 Windows 轻量级纯本地自动开箱计数器，采用 **多分辨率几何锚点定位 + RapidOCR（PP-OCRv6）统一字高局部识别 + 防误计状态机**，全程 **100% 离线运行**、不修改游戏内存、不上传任何隐私数据。
 
-![ApexPackLedger 界面预览](docs/images/standalone_pack_ledger.png)
+![ApexPackLedger v1.1.0 界面预览](docs/images/standalone_pack_ledger_v1_1_0.png)
 
-## 核心特性
+## 核心特性（v1.1.0）
 
-- **零侵入后台自动计数**：自动检测前台 Apex Legends 窗口（`1080p / 2K / 4K` 及 `16:10` 居中 HUD 自适应），平时 `0.30s` 低频探测，进入开箱页自动提频至 `0.20s`。
-- **精准支持单开 & 批量连开**：不仅识别「开启 N 个」，更支持长按批量开启时的「按住打开 + 升级 N 个」状态，自动分辨普通（蓝色）/ 史诗（紫色）/ 传说（金色）组合包。
-- **严格防误计状态机**：要求读数新鲜稳定 + 真正经过开箱动画过场 + 奖励页双帧确认；仅调数字未开箱、按 ESC 取消或中途切屏均不会误计。
-- **双凭证自动截图落库**：每一笔自动记录同时保存 **「开箱数量截图」** 与 **「开箱结果产物截图」**（`960px` WebP 压缩 + SHA-256 去重存入本地 SQLite `%LOCALAPPDATA%\ApexPackLedger\history.sqlite3`）。
-- **离线视频回放验证**：支持 GUI 一键导入录屏视频或通过 `--replay` 命令行批量校验识别准确率。
+- **全比例多分辨率自适应**：原生支持 **`4:3`（1920×1440）、`16:10`（1920×1200 / 2560×1600）、`16:9`（1920×1080 / 2560×1440）、`21:9`（3438×1438）**（拉伸全屏与原生无拉伸均已实测通过），并抗左上角 `cl_showpos 1` 坐标叠字干扰。
+- **火花计数器 & 动态箱型分类统计**：
+  - 数据库内置 `pack_type_counts` 动态汇总表：**已有相同箱型自动累加，遇到新活动箱以识别到的名称自动新增字段**；
+  - **火花计数器**仅统计 **`稀有` + `史诗` + `传说`** 标准箱；任何活动组合包（如 `《Apex Legends》| 哥斯拉` 或未来新活动箱）自动按活动名各自独立统计，互不混算；
+  - 向下兼容旧版账本，首次打开自动归一化回填历史记录。
+- **单抽 & 连抽 & 活动箱全流程防误计**：
+  - 开箱页自动提频至 **`15 fps`（67ms）**，稳稳捕捉 `100ms` 级极速 `+1 / -1` 微调与鼠标悬停变橙状态；
+  - 支持活动箱长按后暂存数量、等待奖励页核对入账；仅调数字未开箱、按 `Esc` 返回大厅或中途切屏均不会误计。
+- **双凭证自动截图落库**：每一笔自动记录同时保存 **「开箱数量截图」** 与 **「开箱奖励截图」**（`960px` WebP 压缩 + SHA-256 去重存入本地 SQLite `%LOCALAPPDATA%\ApexPackLedger\history.sqlite3`）。
+- **离线视频回放验证**：支持 GUI 一键导入录屏视频，或通过 `--replay` / `--realtime` / `--metrics` / `--ledger-dir` 命令行批量评测识别准确率。
 
 ## 下载使用（Windows）
 
@@ -20,8 +25,9 @@
 
 ## 实测报告与技术原理
 
-查看完整的实测验证报告（3 批共 21 抽、准确率 100%、含全部实拍截图与五级流水线技术原理）：
-👉 **[ApexPackLedger v1.0.16 开箱自动计数测试报告与技术原理](docs/TEST_REPORT.md)**
+- **[v1.1.0 多分辨率最终验收与技术识别报告（含 6 大识别位置、输出结果与 19 轮实测对比）](docs/MULTIRES_FINAL_REPORT.md)**
+- **[多分辨率初测失败报告与 5 大根因剖析（修复前基线）](docs/MULTIRES_FAILURE_REPORT.md)**
+- **[v1.0.16 初始版本测试报告与基础架构说明](docs/TEST_REPORT.md)**
 
 ## 从源码运行与打包
 
@@ -36,9 +42,9 @@ pip install -r requirements.txt
 $env:PYTHONPATH = ".\client"
 python pack_tracker\desktop.py
 
-# 4. 命令行离线回放测试视频
+# 4. 命令行离线回放测试视频（可加 --realtime 模拟 1.0x 原速挂机）
 $env:PYTHONPATH = ".\client"
-python pack_tracker\desktop.py --replay "你的开箱录屏.mp4"
+python pack_tracker\desktop.py --replay "你的开箱录屏.mp4" --metrics
 
 # 5. 运行单元测试
 $env:PYTHONPATH = ".;.\client"
@@ -53,12 +59,12 @@ pyinstaller --noconfirm pack_tracker\ApexPackLedger.spec
 
 | 路径 | 说明 |
 | :--- | :--- |
-| `pack_tracker/desktop.py` | 独立主窗口 UI、实时监控线程、离线视频回放与 `--replay` CLI |
-| `pack_tracker/vision.py` | 边缘指纹锚点检测 + RapidOCR（PP-OCRv6）局部读数与帧差缓存 |
-| `pack_tracker/counter.py` | 防误计开箱状态机 |
-| `pack_tracker/ledger.py` | SQLite 本地账本与双截图 SHA-256 去重存储 |
-| `pack_tracker/replay.py` | 离线视频回放驱动 |
-| `pack_tracker/data/screens.json` | 开箱页 / 单开奖励页 / 批量奖励页边缘指纹模板 |
+| `pack_tracker/desktop.py` | 独立主窗口 UI（火花计数器 + 动态箱型胶囊）、实时监控线程、离线回放与 CLI |
+| `pack_tracker/vision.py` | 全比例多分辨率锚点定位 + RapidOCR（PP-OCRv6）统一字高读数与帧差缓存 |
+| `pack_tracker/counter.py` | 防误计开箱状态机（含活动箱长按暂存与 `Esc` 取消清零） |
+| `pack_tracker/ledger.py` | SQLite 本地账本、`pack_type_counts` 动态箱型表、旧库迁移与双截图去重 |
+| `pack_tracker/replay.py` | 实时/离线回放采样驱动（开箱页 `15 fps`、动画/奖励 `6 fps`、空闲 `3.3 fps`） |
+| `pack_tracker/data/screens.json` | 16:9 边缘指纹快速通道模板 |
 | `pack_tracker/ApexPackLedger.spec` | PyInstaller 单文件打包配置 |
-| `pack_tracker/test_counter.py` | 状态机与账本单元测试 |
-| `client/` | Evo 暗色主题、Win32 前台窗口抓取、WebP 编解码与截图查看器 |
+| `pack_tracker/test_counter.py` | 多分辨率、动态箱型、火花统计、状态机与桌面 UI 回归单元测试 |
+| `client/` | Evo 暗色主题、Win32 前台窗口抓取、纯离线本地凭证查看器 |

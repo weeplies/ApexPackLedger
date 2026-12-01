@@ -1,8 +1,24 @@
 """The standalone app stores confirmed quantities and unresolved results locally."""
+from __future__ import annotations
+
 import hashlib
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+
+
+UNKNOWN = "未识别类型"
+LEGACY_TYPE_MAP = {"普通（蓝色）": "稀有", "史诗（紫色）": "史诗", "传说（金色）": "传说"}
+SPARK_TYPES = ("稀有", "史诗", "传说")
+
+
+def normalize_pack_type(pack_type: str) -> str:
+    name = (pack_type or "").strip()
+    return LEGACY_TYPE_MAP.get(name, name or UNKNOWN)
+
+
+def is_spark_pack(pack_type: str) -> bool:
+    return normalize_pack_type(pack_type) in SPARK_TYPES
 
 
 def prepare_screenshots(db, table):
@@ -43,8 +59,33 @@ class Ledger:
             """)
 
             prepare_screenshots(self.db, "entries")
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS pack_type_counts (
+                    pack_type TEXT PRIMARY KEY,
+                    count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
+                    is_spark INTEGER NOT NULL DEFAULT 0 CHECK (is_spark IN (0, 1)),
+                    updated_at TEXT NOT NULL
+                )
+            """)
+            if not self.db.execute("SELECT 1 FROM pack_type_counts LIMIT 1").fetchone():
+                counts = {}
+                for row in self.db.execute("SELECT pack_type, SUM(quantity) FROM entries "
+                                           "WHERE quantity IS NOT NULL GROUP BY pack_type"):
+                    name = normalize_pack_type(row[0])
+                    counts[name] = counts.get(name, 0) + row[1]
+                now = datetime.now().astimezone().isoformat(timespec="seconds")
+                for name, count in counts.items():
+                    self._add_type_count(name, count, now)
+
+    def _add_type_count(self, pack_type, quantity, now):
+        self.db.execute("""
+            INSERT INTO pack_type_counts (pack_type, count, is_spark, updated_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT(pack_type) DO UPDATE SET count = count + excluded.count,
+                is_spark = excluded.is_spark, updated_at = excluded.updated_at
+        """, (pack_type, quantity, int(is_spark_pack(pack_type)), now))
 
     def add(self, quantity, pack_type, reason, screenshot=None, quantity_screenshot=None):
+        pack_type = normalize_pack_type(pack_type)
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         with self.db:
             self.db.execute(
@@ -53,9 +94,26 @@ class Ledger:
                 (now, quantity, pack_type, reason, attach_receipt(self.db, screenshot),
                  attach_receipt(self.db, quantity_screenshot)),
             )
+            if quantity is not None:
+                self._add_type_count(pack_type, quantity, now)
 
     def list(self):
         return self.db.execute("SELECT * FROM entries ORDER BY id DESC").fetchall()
+
+    def type_counts(self) -> list[dict]:
+        rows = self.db.execute("""
+            SELECT pack_type, count, is_spark, updated_at FROM pack_type_counts
+            ORDER BY CASE pack_type WHEN ? THEN 0 WHEN ? THEN 1 WHEN ? THEN 2
+                                     WHEN ? THEN 4 ELSE 3 END,
+                     count DESC, pack_type ASC
+        """, (*SPARK_TYPES, UNKNOWN))
+        return [dict(row) for row in rows]
+
+    def spark_total(self) -> int:
+        return self.db.execute("SELECT COALESCE(SUM(count), 0) FROM pack_type_counts WHERE is_spark = 1").fetchone()[0]
+
+    def event_counts(self) -> list[dict]:
+        return [row for row in self.type_counts() if not row["is_spark"] and row["pack_type"] != UNKNOWN]
 
     def reset_baseline(self):
         if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='manual_reset' AND type='table'").fetchone():
@@ -65,11 +123,17 @@ class Ledger:
         return None
 
     def confirm(self, entry_id, quantity):
+        if quantity is None:
+            return
         with self.db:
-            self.db.execute(
-                "UPDATE entries SET quantity = ?, reason = '已手动补填' WHERE id = ? AND quantity IS NULL",
+            row = self.db.execute(
+                "UPDATE entries SET quantity = ?, reason = '已手动补填' WHERE id = ? AND quantity IS NULL "
+                "RETURNING pack_type",
                 (quantity, entry_id),
-            )
+            ).fetchone()
+            if row is not None:
+                now = datetime.now().astimezone().isoformat(timespec="seconds")
+                self._add_type_count(normalize_pack_type(row["pack_type"]), quantity, now)
 
     def dismiss(self, entry_id):
         with self.db:
