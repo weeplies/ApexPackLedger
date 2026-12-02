@@ -50,6 +50,7 @@
 
 ## 实测报告与技术原理
 
+- **[v1.2.1 资源占比与全量 9 视频 1.0× 实时模拟性能报告（CPU / 内存 / 延迟 / 零泄漏验证）](docs/V1_2_1_RESOURCE_BENCHMARK_REPORT.md)**
 - **[多分辨率最终验收与三语技术识别报告（含 6 大识别位置、三语输出结果与 19 轮实测对比）](docs/MULTIRES_FINAL_REPORT.md)**
 - **[多分辨率初测失败报告与 5 大根因剖析（修复前基线）](docs/MULTIRES_FAILURE_REPORT.md)**
 - **[v1.0.16 初始版本测试报告与基础架构说明](docs/TEST_REPORT.md)**
