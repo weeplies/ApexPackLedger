@@ -46,6 +46,7 @@ TITLES = {
 MENU_LABELS = ((-.488, "play", {"游玩", "遊玩", "PLAY"}), (.470, "store", {"商店", "STORE"}))
 MIN_ANCHOR = 0.63
 MIN_OCR = 0.88
+OCR_MODEL = "PP-OCRv6_rec_small.onnx"
 
 
 @dataclass(frozen=True)
@@ -86,8 +87,14 @@ def crop(frame, bounds):
     height, width = frame.shape[:2]
     left, top, right, bottom = bounds
     w, h = REFERENCE
-    return frame[round(top * height / h):round(bottom * height / h),
-                 round(left * width / w):round(right * width / w)]
+    return crop_pixels(frame, round(left * width / w), round(top * height / h),
+                       round(right * width / w), round(bottom * height / h))
+
+
+def crop_pixels(frame, left, top, right, bottom):
+    height, width = frame.shape[:2]
+    return frame[max(0, min(height, top)):max(0, min(height, bottom)),
+                 max(0, min(width, left)):max(0, min(width, right))]
 
 
 def fingerprint(frame, bounds):
@@ -98,6 +105,8 @@ def fingerprint(frame, bounds):
 
 
 def white_pixels(image, level=172):
+    if not image.size:
+        return np.empty(image.shape[:2], dtype=np.uint8)
     return cv2.inRange(image, (level, level, level), (255, 255, 255))
 
 
@@ -106,6 +115,8 @@ def orange_pixels(image):
 
 
 def trim_line(image, mask):
+    if not image.size:
+        return image
     points = cv2.findNonZero(mask)
     if points is None:
         return image[:0]
@@ -115,10 +126,14 @@ def trim_line(image, mask):
 
 def find_button(frame):
     height, width = frame.shape[:2]
+    if not frame.size:
+        return None
     ui_scale = min(1.0, width / height / (16 / 9))
-    left = width // 2 - round(.035 * height)
+    left = max(0, width // 2 - round(.035 * height))
     top = round(.78 * height)
-    area = frame[top:round(.952 * height), left:width // 2 + round(.37 * height)]
+    area = crop_pixels(frame, left, top, width // 2 + round(.37 * height), round(.952 * height))
+    if not area.size:
+        return None
     scale = min(1, 720 / height)
     reduced = cv2.resize(area, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     white = white_pixels(reduced, 145)
@@ -140,7 +155,7 @@ def find_button(frame):
                 continue
             x0, x1 = left + round(x / scale), left + round((x + w) / scale)
             y0, y1 = top + round(y / scale), top + round(by / scale)
-            strip = frame[y0 - 2:y0 + round(.009 * height), x0:x1]
+            strip = crop_pixels(frame, x0, y0 - 2, x1, y0 + max(1, round(.009 * height)))
             orange_border = cv2.countNonZero(orange_pixels(strip)) >= .6 * (x1 - x0)
             return Button(x0, y0, x1, y1, orange_border)
     return None
@@ -152,6 +167,14 @@ class LineReader:
         self.cache = {}
 
     def _load(self):
+        override = os.environ.get("APEX_OCR_MODEL")
+        candidates = (DATA / OCR_MODEL, Path(__file__).resolve().parents[1] / "models" / OCR_MODEL)
+        if override:
+            candidates = (Path(override).expanduser(), *candidates)
+        model = next((path for path in candidates if path.is_file()), None)
+        if model is None:
+            raise OSError(f"找不到本地文字识别模型 {OCR_MODEL}。请设置 APEX_OCR_MODEL 指向模型文件。")
+
         import rapidocr
         from omegaconf import OmegaConf
         from rapidocr import EngineType, LangRec, ModelType, OCRVersion
@@ -167,15 +190,6 @@ class LineReader:
         rec.engine_cfg = config.EngineConfig.onnxruntime
         rec.engine_cfg.intra_op_num_threads = 1
         rec.engine_cfg.inter_op_num_threads = 1
-        configured = os.environ.get("APEX_OCR_MODEL")
-        candidates = [
-            Path(configured) if configured else None,
-            DATA / "PP-OCRv6_rec_small.onnx",
-            Path(__file__).resolve().parents[1] / "models" / "PP-OCRv6_rec_small.onnx",
-        ]
-        model = next((path for path in candidates if path is not None and path.is_file()), None)
-        if model is None:
-            raise OSError("找不到本地文字识别模型 PP-OCRv6_rec_small.onnx，请设置 APEX_OCR_MODEL 或放入 models/ 目录。")
         rec.model_path = str(model)
         class LocalRecognizer(TextRecognizer):
             def get_character_dict(self, _config):
@@ -246,8 +260,10 @@ class PackScreenDetector:
         labels = []
         for offset, name, captions in MENU_LABELS:
             x = width // 2 + round(offset * height)
-            area = frame[round(.013 * height):round(.056 * height),
-                         x - round(.05 * height):x + round(.05 * height)]
+            area = crop_pixels(frame, x - round(.05 * height), round(.013 * height),
+                               x + round(.05 * height), round(.056 * height))
+            if not area.size:
+                return False
             ink = white_pixels(area, 190)
             points = cv2.findNonZero(ink)
             if points is None:
@@ -255,7 +271,7 @@ class PackScreenDetector:
             left, top, w, h = cv2.boundingRect(points)
             if not (.024 * height <= w <= .095 * height and .014 * height <= h <= .029 * height):
                 return False
-            line = cv2.cvtColor(ink[top:top + h, left:left + w], cv2.COLOR_GRAY2BGR)
+            line = cv2.cvtColor(crop_pixels(ink, left, top, left + w, top + h), cv2.COLOR_GRAY2BGR)
             labels.append((name, captions, line))
         return all(compact_text(self.reader.read(("menu", name), line)) in captions
                    for name, captions, line in labels)
@@ -264,7 +280,7 @@ class PackScreenDetector:
         height, width = frame.shape[:2]
         ui_scale = min(1.0, width / height / (16 / 9))
         top = round(.03 * height)
-        area = frame[top:round(.16 * height), offset:min(width, offset + round(.54 * height))]
+        area = crop_pixels(frame, offset, top, offset + round(.54 * height), round(.16 * height))
         if not area.size:
             return "other"
         scale = min(1, 720 / height)
@@ -279,7 +295,7 @@ class PackScreenDetector:
             for x, y, w, h in map(cv2.boundingRect, contours):
                 if not (x <= .115 * unit and .023 * unit <= h <= .068 * unit):
                     continue
-                line_mask = white[y:y + h, x:x + w]
+                line_mask = crop_pixels(white, x, y, x + w, y + h)
                 wx, wy, ink_width, ink_height = cv2.boundingRect(line_mask)
                 if not (.13 * unit * ui_scale <= ink_width <= .52 * unit
                         and 3.0 * h * ui_scale <= ink_width <= 14 * h):
@@ -289,10 +305,10 @@ class PackScreenDetector:
                     continue
                 checked.add(bounds)
                 # Threshold the strip so motion behind the title does not invalidate its cache.
-                line = area[round(y / scale):round((y + h) / scale),
-                            round(x / scale):round((x + w) / scale)]
+                line = crop_pixels(area, round(x / scale), round(y / scale),
+                                   round((x + w) / scale), round((y + h) / scale))
                 line = cv2.cvtColor(white_pixels(line, 180), cv2.COLOR_GRAY2BGR)
-                label = self.reader.read(("title", offset), trim_line(line, line[:, :, 0]), minimum=.82)
+                label = self.reader.read(("title", offset, spacing), trim_line(line, line[:, :, 0]), minimum=.82)
                 label = compact_text(label).lstrip("0123456789-“”‘’\"'|丨｜·•.,，。:：")
                 for page, captions in TITLES.items():
                     if label in captions:
@@ -304,22 +320,26 @@ class PackScreenDetector:
         center = width // 2
         left, right = center - round(.14 * height), center + round(.19 * height)
         top = round(.80 * height)
-        area = frame[top:round(.935 * height), left:right]
+        area = crop_pixels(frame, left, top, right, round(.935 * height))
+        if not area.size:
+            return False
         # The orange remaining label sits directly beneath the white pack caption.
         orange = orange_pixels(area)
-        joined = cv2.dilate(orange, np.ones((3, round(.009 * height)), np.uint8))
+        joined = cv2.dilate(orange, np.ones((3, max(1, round(.009 * height))), np.uint8))
         contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for x, y, w, h in map(cv2.boundingRect, contours):
             if not (.022 * height <= w <= .16 * height and .007 * height <= h <= .024 * height
                     and 2.0 * h <= w <= 10.5 * h and max(.019 * height, .85 * height - top) <= y
                     <= .915 * height - top):
                 continue
-            lower = area[y:y + h, x:x + w]
-            mask = orange[y:y + h, x:x + w]
+            lower = crop_pixels(area, x, y, x + w, y + h)
+            mask = crop_pixels(orange, x, y, x + w, y + h)
             if not .13 <= cv2.countNonZero(mask) / (w * h) <= .66:
                 continue
-            upper_right = min(area.shape[1], x + max(3 * w, round(.22 * height)))
-            upper = area[y - round(.019 * height):y, x:upper_right]
+            upper_right = x + max(3 * w, round(.22 * height))
+            upper = crop_pixels(area, x, y - round(.019 * height), upper_right, y)
+            if not upper.size:
+                continue
             white = white_pixels(upper)
             points = cv2.findNonZero(white)
             if points is None:
@@ -337,23 +357,33 @@ class PackScreenDetector:
     def _pack_type(self, frame, button):
         height = frame.shape[0]
         center = (button.left + button.right) // 2
-        area = frame[button.top - round(.12 * height):button.top - round(.008 * height),
-                     center - round(.16 * height):center + round(.18 * height)]
+        left = center - round(.16 * height)
+        area = crop_pixels(frame, left, button.top - round(.12 * height),
+                           center + round(.18 * height), button.top - round(.008 * height))
+        if not area.size:
+            return UNKNOWN
         hsv = cv2.cvtColor(area, cv2.COLOR_BGR2HSV)
-        # Type labels are blue, purple or gold. Restrict the gold band to the text area of the control.
+        # Keep warm hues in the central text band above the orange opening button.
         colored = cv2.inRange(hsv, (85, 80, 142), (165, 255, 255))
-        gold = cv2.inRange(hsv, (16, 85, 155), (37, 255, 255))
-        x0, x1 = round(.12 * height), round(.23 * height)
-        gold_left, gold_right = round(.065 * height), round(.275 * height)
-        colored[:, gold_left:gold_right] |= gold[:, gold_left:gold_right]
-        joined = cv2.dilate(colored, np.ones((3, round(.023 * height)), np.uint8))
+        shift = min(0, left)
+        x0, x1 = round(.12 * height) + shift, round(.23 * height) + shift
+        gold_left = max(0, min(area.shape[1], round(.065 * height) + shift))
+        gold_right = max(0, min(area.shape[1], round(.275 * height) + shift))
+        band = hsv[:, gold_left:gold_right]
+        if band.size:
+            gold = cv2.inRange(band, (16, 85, 155), (37, 255, 255))
+            red = cv2.inRange(band, (0, 95, 150), (13, 255, 255))
+            crimson = cv2.inRange(band, (166, 95, 150), (180, 255, 255))
+            colored[:, gold_left:gold_right] |= gold | red | crimson
+        joined = cv2.dilate(colored, np.ones((3, max(1, round(.023 * height))), np.uint8))
         contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         event = UNKNOWN
         for x, y, w, h in sorted(map(cv2.boundingRect, contours), key=lambda box: -box[2]):
             if not (.023 * height <= w <= .31 * height and .009 * height <= h <= .038 * height
                     and x < x1 and x + w > x0):
                 continue
-            line = trim_line(area[y:y + h, x:x + w], colored[y:y + h, x:x + w])
+            line = trim_line(crop_pixels(area, x, y, x + w, y + h),
+                             crop_pixels(colored, x, y, x + w, y + h))
             label = self.reader.read("type", line, minimum=.78, keep_spaces=True).strip(TYPE_EDGE_NOISE)
             compact = compact_text(label)
             if compact in TYPE_NAMES:
@@ -379,21 +409,22 @@ class PackScreenDetector:
         height = frame.shape[0]
         left, top, right, bottom = button.left, button.top, button.right, button.bottom
         width, depth = right - left, bottom - top
-        label_row = frame[top + round(.28 * depth):top + round(.73 * depth),
-                          left:right]
-        label_area = label_row[:, round(.17 * width):round(.83 * width)]
+        label_top, label_bottom = top + round(.28 * depth), top + round(.73 * depth)
+        label_area = crop_pixels(frame, left + round(.17 * width), label_top,
+                                 left + round(.83 * width), label_bottom)
         label = compact_text(self.reader.read("open-button", trim_line(label_area, white_pixels(label_area))))
         amount = OPEN_TEXT.fullmatch(label)
         held = label in HOLD_LABELS
         if button.orange and not amount:
             # The hold label moves right to leave room for the mouse and its progress ring.
-            label_area = label_row[:, round(.34 * width):round(.85 * width)]
+            label_area = crop_pixels(frame, left + round(.34 * width), label_top,
+                                     left + round(.85 * width), label_bottom)
             label = compact_text(self.reader.read("hold-button", trim_line(label_area, white_pixels(label_area)),
                                                   minimum=.74))
             held = held or matches_hold_label(label)
             center = (left + right) // 2
-            row = frame[top - round(.81 * depth):top - round(.50 * depth),
-                        center - round(.095 * height):center + round(.115 * height)]
+            row = crop_pixels(frame, center - round(.095 * height), top - round(.81 * depth),
+                              center + round(.115 * height), top - round(.50 * depth))
             # Only the upgrade line carries a supported claim about quantity.
             upgrade = HOLD_TEXT.fullmatch(compact_text(self.reader.read("upgrade", trim_line(row, white_pixels(row, 158)),
                                                                        minimum=.82)))

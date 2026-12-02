@@ -2,6 +2,7 @@
 import argparse
 import json
 import logging
+from collections import Counter as TypeCounts
 from logging.handlers import RotatingFileHandler
 import os
 import sqlite3
@@ -26,9 +27,8 @@ from appearance import (
     rounded_image, set_window_icon, site_brand, surface_label, table_scrollbars,
 )
 from capture import acquire_instance, enable_dpi_awareness, foreground_apex_window, grab_client, release_instance
-from app_update import update_button
-from pack_tracker.ledger import Ledger, SPARK_TYPES, UNKNOWN
-from pack_receipts import PackReceipts
+from pack_tracker.ledger import Ledger, SPARK_TYPES, UNKNOWN, normalize_pack_type
+from pack_tracker.standalone_services import LocalPackReceipts, standalone_update_button
 
 TITLE = "Apex 开箱计数器"
 SCREENSHOTS = {"quantity_screenshot_id": "开箱数量", "screenshot_id": "开箱奖励"}
@@ -118,7 +118,12 @@ class Desktop:
         self.capture_handle = None
         self.folder = Path(folder) if folder else data_dir()
         self.db = Ledger(self.folder / "history.sqlite3")
-        self.receipts = PackReceipts(self.folder / "history.sqlite3")
+        if panel is not None:
+            from pack_receipts import PackReceipts
+
+            self.receipts = PackReceipts(self.folder / "history.sqlite3")
+        else:
+            self.receipts = LocalPackReceipts(self.folder / "history.sqlite3")
         self.log = logging.Logger("pack-capture")
         self.closing = False
         self.events = Queue()
@@ -170,7 +175,7 @@ class Desktop:
             anchor="w", padx=round(18 * scale), pady=(round(25 * scale), round(28 * scale)))
         ttk.Button(sidebar, text="开箱记录", style="Active.Nav.TButton",
                    command=lambda: self.table.focus_set()).pack(fill="x", padx=13)
-        update_button(sidebar, "ApexPackLedger", self.close, lambda: self.mode == "replay")
+        standalone_update_button(sidebar, "ApexPackLedger", self.close, lambda: self.mode == "replay")
         ttk.Button(sidebar, text="本地存档", style="Nav.TButton",
                    command=lambda: os.startfile(self.folder)).pack(side="bottom", fill="x", padx=13, pady=14)
 
@@ -257,15 +262,21 @@ class Desktop:
         actions = ttk.Frame(body)
         actions.grid(row=5, column=0, sticky="ew", pady=(5, 0))
         self.image_buttons = {}
+        action_style = "Filter.TButton" if self.panel is None else "TButton"
         for field, label in SCREENSHOTS.items():
-            button = ttk.Button(actions, text=label + "图", command=lambda key=field: self.open_receipt(key))
+            button = ttk.Button(actions, text=label + "图", style=action_style,
+                                command=lambda key=field: self.open_receipt(key))
             button.pack(side="left", padx=(0, 6))
             self.image_buttons[field] = button
         if self.panel is None:
-            ttk.Button(actions, text="手动补记", command=self.manual).pack(side="left")
-        self.dismiss_button = ttk.Button(actions, text="忽略待补", command=self.dismiss)
+            ttk.Button(actions, text="手动补记", style=action_style, command=self.manual).pack(side="left")
+            self.edit_button = ttk.Button(actions, text="修改记录", style=action_style, command=self.edit)
+            self.edit_button.pack(side="left", padx=6)
+            self.delete_button = ttk.Button(actions, text="删除记录", style=action_style, command=self.delete)
+            self.delete_button.pack(side="left")
+        self.dismiss_button = ttk.Button(actions, text="忽略待补", style=action_style, command=self.dismiss)
         self.dismiss_button.pack(side="right")
-        self.confirm_button = ttk.Button(actions, text="补填数量", command=self.confirm)
+        self.confirm_button = ttk.Button(actions, text="补填数量", style=action_style, command=self.confirm)
         self.confirm_button.pack(side="right", padx=(0, 8))
         if self.panel is not None:
             body.bind("<Configure>", self.fit_body, add="+")
@@ -386,6 +397,10 @@ class Desktop:
         state = "normal" if row is not None and row["quantity"] is None else "disabled"
         self.confirm_button.configure(state=state)
         self.dismiss_button.configure(state=state)
+        if self.panel is None:
+            state = "normal" if row is not None else "disabled"
+            self.edit_button.configure(state=state)
+            self.delete_button.configure(state=state)
         for field, button in self.image_buttons.items():
             button.configure(state="normal" if row and row[field] else "disabled")
 
@@ -398,10 +413,74 @@ class Desktop:
         return simpledialog.askinteger("补记数量", "这一笔实际已开启多少个组合包？",
                                        parent=self.root, minvalue=1, maxvalue=1_000_000)
 
+    def ask_entry(self, title, quantity=None, pack_type=SPARK_TYPES[0]):
+        window = tk.Toplevel(self.root, background=BACKGROUND)
+        window.title(title)
+        window.transient(self.root)
+        window.resizable(False, False)
+        pane = ttk.Frame(window, padding=16)
+        pane.pack(fill="both", expand=True)
+        amount_text = tk.StringVar(master=window, value="" if quantity is None else str(quantity))
+        type_text = tk.StringVar(master=window, value=pack_type)
+        hint = tk.StringVar(master=window)
+        result = None
+
+        ttk.Label(pane, text="数量（正整数）").grid(row=0, column=0, sticky="w", padx=(0, 12))
+        amount = ttk.Entry(pane, textvariable=amount_text, width=26)
+        amount.grid(row=0, column=1, sticky="ew")
+        ttk.Label(pane, text="箱型").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        names = dict.fromkeys((*SPARK_TYPES, *(row["pack_type"] for row in self.rows.values()
+                                               if row["pack_type"] != UNKNOWN)))
+        ttk.Combobox(pane, textvariable=type_text, values=tuple(names), state="normal", width=24).grid(
+            row=1, column=1, sticky="ew", pady=(8, 0))
+        ttk.Label(pane, textvariable=hint, foreground=WARN).grid(row=2, column=0, columnspan=2, sticky="w")
+
+        def submit(_event=None):
+            nonlocal result
+            try:
+                value = int(amount_text.get())
+            except ValueError:
+                value = 0
+            if not 1 <= value <= 1_000_000:
+                hint.set("请输入 1 到 1,000,000 之间的正整数。")
+                amount.focus_set()
+                return
+            name = type_text.get().strip()
+            if not name:
+                hint.set("请选择或输入箱型。")
+                return
+            result = value, name
+            window.destroy()
+
+        actions = ttk.Frame(pane)
+        actions.grid(row=3, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(actions, text="取消", command=window.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="保存", style="Primary.TButton", command=submit).pack(side="left")
+        window.bind("<Return>", submit)
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.wait_visibility()
+        window.grab_set()
+        amount.focus_set()
+        amount.selection_range(0, "end")
+        window.wait_window()
+        return result
+
     def manual(self):
-        amount = self.ask_quantity()
-        if amount is not None:
-            self.store(lambda: self.db.add(amount, UNKNOWN, "手动补记"))
+        entry = self.ask_entry("手动补记")
+        if entry is not None:
+            self.store(lambda: self.db.add(*entry, "手动补记"))
+
+    def edit(self):
+        row = self.selected()
+        if row is not None:
+            entry = self.ask_entry("修改记录", row["quantity"], row["pack_type"])
+            if entry is not None:
+                self.store(lambda: self.db.update_entry(row["id"], *entry))
+
+    def delete(self):
+        row = self.selected()
+        if row is not None and messagebox.askyesno("删除记录", "确定删除选中的批次记录？", parent=self.root):
+            self.store(lambda: self.db.delete(row["id"]))
 
     def confirm(self):
         row = self.selected()
@@ -525,7 +604,7 @@ class Desktop:
         def save(entry, reward, quantity):
             self.events.put(("entry", (entry, encode(reward), encode(quantity))))
 
-        session = CaptureSession(save, counter=self.counter)
+        session = CaptureSession(save, counter=self.counter, warm_up=False)
 
         try:
             while not self.stop.is_set():
@@ -600,14 +679,27 @@ class Desktop:
         pane = ttk.Frame(window, padding=15)
         pane.pack(fill="both", expand=True)
         pane.columnconfigure(0, weight=1)
-        pane.rowconfigure(1, weight=1)
+        pane.rowconfigure(2, weight=1)
         entries = [entry for _, batches in results for entry in batches]
-        total = sum(entry.quantity or 0 for entry in entries)
+        counts = TypeCounts()
+        for entry in entries:
+            if entry.quantity is not None:
+                counts[normalize_pack_type(entry.pack_type)] += entry.quantity
+        total = sum(counts.values())
+        spark = sum(counts[name] for name in SPARK_TYPES)
         pending = sum(entry.quantity is None for entry in entries)
-        ttk.Label(pane, text=f"回放计数 {total} 个 · {len(entries)} 批 · {pending} 批待补",
-                  font=(FONT, 13, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 11))
+        ttk.Label(pane, text=f"总计 {total:,} 个 · 火花计数 {spark:,} · {len(entries):,} 批 · {pending:,} 批待补",
+                  font=(FONT, 13, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 4))
+        names = [name for name in SPARK_TYPES if name in counts]
+        names.extend(sorted(counts.keys() - {*SPARK_TYPES, UNKNOWN}, key=lambda name: (-counts[name], name)))
+        if UNKNOWN in counts:
+            names.append(UNKNOWN)
+        if names:
+            detail = ttk.Label(pane, text=" · ".join(f"{name} {counts[name]:,}" for name in names), justify="left")
+            detail.grid(row=1, column=0, sticky="ew", pady=(0, 7))
+            detail.bind("<Configure>", lambda event: detail.configure(wraplength=event.width))
         table = self.make_table(pane, ("视频", "结果时间", "数量", "类型", "识别说明"),
-                                (190, 72, 52, 155, 156), row=1)
+                                (190, 72, 52, 155, 156), row=2)
         row_index = 0
         for name, batches in results:
             for entry in batches:
@@ -617,7 +709,7 @@ class Desktop:
                 table.insert("", "end", values=(name, timestamp(entry.at), entry.quantity or "待补",
                                                entry.pack_type, entry.reason), tags=tags)
                 row_index += 1
-        ttk.Button(pane, text="关闭", command=window.destroy).grid(row=3, column=0, sticky="e", pady=(9, 0))
+        ttk.Button(pane, text="关闭", command=window.destroy).grid(row=4, column=0, sticky="e", pady=(9, 0))
 
     def drain_events(self):
         try:
@@ -704,42 +796,19 @@ def main():
     if not args.replay and (args.realtime or args.metrics or args.ledger_dir):
         parser.error("--realtime、--metrics 和 --ledger-dir 需要 --replay。")
     if args.replay:
-        import cv2
-        from pack_tracker.replay import encode_receipt, run_replay
-        cv2.setNumThreads(1)
-        if args.ledger_dir:
-            args.ledger_dir.mkdir(parents=True)
-        reports = []
-        for index, path in enumerate(args.replay, 1):
-            report = {"file": Path(path).name}
-            metrics = {} if args.metrics or args.realtime else None
-            ledger = None
-
-            def save(entry, reward, quantity):
-                ledger.add(entry.quantity, entry.pack_type, entry.reason,
-                           encode_receipt(reward), encode_receipt(quantity))
-
-            try:
-                if args.ledger_dir:
-                    ledger_path = args.ledger_dir / str(index) / "history.sqlite3"
-                    ledger = Ledger(ledger_path)
-                    report["ledger"] = f"{index}/history.sqlite3"
-                entries = run_replay(path, realtime=args.realtime, metrics=metrics,
-                                     save=save if ledger else None)
-                report["batches"] = [asdict(entry) for entry in entries]
-                if ledger:
-                    for batch, row in zip(report["batches"], reversed(ledger.list()), strict=True):
-                        batch.update(screenshot_id=row["screenshot_id"], quantity_screenshot_id=row["quantity_screenshot_id"])
-                if metrics is not None:
-                    report["metrics"] = metrics
-                reports.append(report)
-            finally:
-                if ledger:
-                    ledger.close()
-            if args.output:
-                args.output.write_text(json.dumps(reports, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        if not args.output:
-            print(json.dumps(reports, ensure_ascii=False, indent=2))
+        try:
+            for stream in (sys.stdout, sys.stderr):
+                reconfigure = getattr(stream, "reconfigure", None)
+                if callable(reconfigure):
+                    reconfigure(encoding="utf-8", errors="replace")
+            replay_cli(args)
+        except Exception as exc:
+            if sys.stderr is not None:
+                try:
+                    print(f"回放失败：{exc}", file=sys.stderr)
+                except (OSError, ValueError):
+                    pass
+            sys.exit(1)
         return
     enable_dpi_awareness()
     handle = singleton()
@@ -752,6 +821,46 @@ def main():
         root.mainloop()
     finally:
         release_instance(handle)
+
+
+def replay_cli(args):
+    import cv2
+    from pack_tracker.replay import encode_receipt, run_replay
+
+    cv2.setNumThreads(1)
+    if args.ledger_dir:
+        args.ledger_dir.mkdir(parents=True)
+    reports = []
+    for index, path in enumerate(args.replay, 1):
+        report = {"file": Path(path).name}
+        metrics = {} if args.metrics or args.realtime else None
+        ledger = None
+
+        def save(entry, reward, quantity):
+            ledger.add(entry.quantity, entry.pack_type, entry.reason,
+                       encode_receipt(reward), encode_receipt(quantity))
+
+        try:
+            if args.ledger_dir:
+                ledger_path = args.ledger_dir / str(index) / "history.sqlite3"
+                ledger = Ledger(ledger_path)
+                report["ledger"] = f"{index}/history.sqlite3"
+            entries = run_replay(path, realtime=args.realtime, metrics=metrics,
+                                 save=save if ledger else None)
+            report["batches"] = [asdict(entry) for entry in entries]
+            if ledger:
+                for batch, row in zip(report["batches"], reversed(ledger.list()), strict=True):
+                    batch.update(screenshot_id=row["screenshot_id"], quantity_screenshot_id=row["quantity_screenshot_id"])
+            if metrics is not None:
+                report["metrics"] = metrics
+            reports.append(report)
+        finally:
+            if ledger:
+                ledger.close()
+        if args.output:
+            args.output.write_text(json.dumps(reports, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if not args.output and sys.stdout is not None:
+        print(json.dumps(reports, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

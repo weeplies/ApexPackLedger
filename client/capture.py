@@ -1,7 +1,8 @@
 import ctypes as win
+from collections import OrderedDict
 from ctypes import wintypes as w
 from pathlib import PureWindowsPath
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 from PIL import ImageGrab
 
@@ -26,6 +27,9 @@ _kernel.QueryFullProcessImageNameW.argtypes = (w.HANDLE, w.DWORD, w.LPWSTR, win.
 _kernel.CloseHandle.argtypes = (w.HANDLE,)
 _kernel.CreateMutexW.argtypes = (w.LPVOID, w.BOOL, w.LPCWSTR)
 _kernel.CreateMutexW.restype = w.HANDLE
+_process_verdicts = OrderedDict()
+_process_verdicts_lock = Lock()
+_PROCESS_CACHE_LIMIT = 64
 
 
 def enable_dpi_awareness():
@@ -48,19 +52,38 @@ def release_instance(handle):
     _kernel.CloseHandle(handle)
 
 
-def _is_apex_window(hwnd, *, allow_title=True):
-    pid = w.DWORD()
-    _user.GetWindowThreadProcessId(hwnd, win.byref(pid))
-    process = _kernel.OpenProcess(0x1000, False, pid.value)
+def _apex_process(pid):
+    process = _kernel.OpenProcess(0x1000, False, pid)
     if process:
         try:
             path = win.create_unicode_buffer(1024)
             length = w.DWORD(len(path))
-            if _kernel.QueryFullProcessImageNameW(process, 0, path, win.byref(length)):
-                if PureWindowsPath(path.value).stem.casefold() in {"r5apex", "r5apex_dx12"}:
-                    return True
+            if _kernel.QueryFullProcessImageNameW(process, 0, path, win.byref(length)) and path.value:
+                return PureWindowsPath(path.value).stem.casefold() in {"r5apex", "r5apex_dx12"}
         finally:
             _kernel.CloseHandle(process)
+    return None
+
+
+def _clear_apex_window_cache():
+    with _process_verdicts_lock:
+        _process_verdicts.clear()
+
+
+def _is_apex_window(hwnd, *, allow_title=True):
+    pid = w.DWORD()
+    _user.GetWindowThreadProcessId(hwnd, win.byref(pid))
+    if pid.value:
+        key = (hwnd, pid.value)
+        with _process_verdicts_lock:
+            if key not in _process_verdicts:
+                _process_verdicts[key] = _apex_process(pid.value)
+                if len(_process_verdicts) > _PROCESS_CACHE_LIMIT:
+                    _process_verdicts.popitem(last=False)
+            verdict = _process_verdicts[key]
+            _process_verdicts.move_to_end(key)
+        if verdict is not None:
+            return verdict
     if not allow_title:
         return False
     title = win.create_unicode_buffer(128)

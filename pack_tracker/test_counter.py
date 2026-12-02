@@ -7,18 +7,19 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import cv2
 import numpy as np
 
-from pack_tracker.counter import Counter
+from pack_tracker.counter import Counter, Entry
 from pack_tracker.ledger import Ledger, SPARK_TYPES, is_spark_pack, normalize_pack_type
 from pack_tracker.replay import CHOOSER_INTERVAL, PROBE_INTERVAL, SAMPLE_INTERVAL, CaptureSession, run_replay
-from pack_tracker.vision import Button, PackScreenDetector, Screen, UNKNOWN, find_button
+from pack_tracker.vision import Button, LineReader, PackScreenDetector, Screen, UNKNOWN, crop_pixels, find_button
 
 
 BLUE = "稀有"
+CLIENT = Path(__file__).resolve().parents[1] / "client"
 SELECTED = Screen("chooser", 6, BLUE, True)
 ACTIVITY = "《Apex Legends》| 哥斯拉"
 TRADITIONAL_ACTIVITY = "《Apex 英雄》| 哥吉拉"
@@ -199,7 +200,7 @@ class VisionTests(unittest.TestCase):
             cv2.rectangle(frame, (x, 112), (x + 22, 158), (255, 255, 255), 3)
         with patch.object(detector.reader, "read", return_value="APEX PACK REWARDS") as read:
             self.assertEqual(detector.read(frame), Screen("batch"))
-            self.assertEqual(read.call_args.args[0], ("title", offset))
+            self.assertEqual(read.call_args.args[0], ("title", offset, .022))
             self.assertGreater(read.call_args.args[1].shape[1], .43 * height)
 
     def test_english_title_and_single_reward_with_local_ocr(self):
@@ -353,7 +354,80 @@ class VisionTests(unittest.TestCase):
                 self.assertEqual(detector._pack_type(self.frame, button), expected)
 
 
+    def test_red_and_crimson_labels_stay_above_the_orange_button(self):
+        detector = PackScreenDetector()
+        button = Button(600, 620, 820, 679, True)
+        hsv = np.zeros((720, 1280, 3), np.uint8)
+        hsv[620:624, 600:820] = (10, 250, 240)
+        with patch.object(detector.reader, "read", return_value="绯红神话") as read:
+            self.assertEqual(detector._pack_type(cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR), button), UNKNOWN)
+            read.assert_not_called()
+            for hue in (0, 13, 166, 179):
+                with self.subTest(hue=hue):
+                    for x in range(655, 745, 12):
+                        hsv[580:592, x:x + 6] = (hue, 240, 235)
+                    self.assertEqual(detector._pack_type(cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR), button), "绯红神话")
+            self.assertEqual(read.call_count, 4)
+
+    def test_title_groupings_use_independent_cache_keys(self):
+        detector = PackScreenDetector()
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        for x in (*range(20, 117, 12), *range(141, 190, 12)):
+            frame[38:62, x:x + 6] = 255
+        with patch.object(detector.reader, "read", side_effect=("", "组合包奖励", "", "开启组合包")) as read:
+            self.assertEqual(detector._title(frame, 0), "batch")
+            self.assertEqual(detector._title(frame, 10), "chooser")
+        self.assertEqual([invocation.args[0] for invocation in read.call_args_list],
+                         [("title", 0, .022), ("title", 0, .037), ("title", 10, .022), ("title", 10, .037)])
+
+    def test_clipped_rois_do_not_wrap_to_the_opposite_edge(self):
+        frame = np.zeros((720, 960, 3), np.uint8)
+        frame[-20:] = 255
+        self.assertEqual(crop_pixels(frame, -20, -6, 10, 10).shape, (10, 10, 3))
+        self.assertFalse(crop_pixels(frame, -20, -6, 10, 10).any())
+        self.assertEqual(crop_pixels(frame, -30, -30, -4, -2).size, 0)
+        detector = PackScreenDetector()
+        button = Button(-60, 2, 5, 8, True)
+        self.assertEqual(detector._chooser(frame, button), Screen("chooser"))
+        self.assertEqual(detector._title(frame, frame.shape[1] + 10), "other")
+        self.assertFalse(detector._single(frame[:, :1]))
+        self.assertIsNone(find_button(frame[:, :0]))
+
+    def test_model_path_priority_and_missing_model_error(self):
+        with tempfile.TemporaryDirectory() as folder, patch("pack_tracker.vision.DATA", Path(folder)), patch.dict(
+                "os.environ", {"APEX_OCR_MODEL": str(Path(folder) / "override.onnx")}):
+            from rapidocr.ch_ppocr_rec import TextRecognizer
+
+            packaged = Path(folder) / "PP-OCRv6_rec_small.onnx"
+            override = Path(folder) / "override.onnx"
+            packaged.touch()
+            override.touch()
+            with patch.object(TextRecognizer, "__init__", return_value=None) as load:
+                LineReader()._load()
+                self.assertEqual(load.call_args.args[0].model_path, str(override))
+                override.unlink()
+                LineReader()._load()
+                self.assertEqual(load.call_args.args[0].model_path, str(packaged))
+            packaged.unlink()
+            with patch("pack_tracker.vision.__file__", str(Path(folder) / "pack_tracker" / "vision.py")):
+                with self.assertRaisesRegex(OSError, "请设置 APEX_OCR_MODEL"):
+                    LineReader()._load()
+
+
 class CaptureSessionTests(unittest.TestCase):
+    @patch("pack_tracker.replay.PackScreenDetector")
+    def test_lazy_session_warms_once_before_recognizing_the_first_frame(self, detector):
+        session = CaptureSession(warm_up=False)
+        instance = detector.return_value
+        instance.read.return_value = ANIMATION
+        session.interrupt()
+        self.assertEqual(instance.method_calls, [])
+        frame = object()
+        session.read(frame, 0)
+        session.interrupt()
+        session.read(frame, 1)
+        self.assertEqual(instance.method_calls, [call.warm_up(), call.read(frame), call.read(frame)])
+
     @patch("pack_tracker.replay.PackScreenDetector")
     def test_chooser_increases_sampling_rate(self, detector):
         session = CaptureSession()
@@ -393,6 +467,72 @@ class CaptureSessionTests(unittest.TestCase):
 
 
 class LedgerTests(unittest.TestCase):
+    def test_delete_and_dismiss_remove_only_unreferenced_receipts_and_adjust_totals(self):
+        with tempfile.TemporaryDirectory() as folder, closing(Ledger(Path(folder) / "history.sqlite3")) as ledger:
+            self.assertEqual(ledger.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(ledger.db.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+            ledger.add(5, BLUE, "已确认", b"shared", b"first-only")
+            ledger.add(3, BLUE, "已确认")
+            ledger.add(None, ACTIVITY, "数量待补", b"last-only", b"shared")
+            pending, kept, removed = ledger.list()
+
+            def receipts():
+                return {row[0] for row in ledger.db.execute("SELECT webp FROM pack_screenshots")}
+
+            ledger.dismiss(removed["id"])
+            self.assertEqual(receipts(), {b"shared", b"first-only", b"last-only"})
+            self.assertEqual(ledger.spark_total(), 8)
+            self.assertTrue(ledger.delete(removed["id"]))
+            self.assertFalse(ledger.delete(removed["id"]))
+            self.assertEqual(ledger.spark_total(), 3)
+            self.assertEqual(receipts(), {b"shared", b"last-only"})
+            ledger.dismiss(pending["id"])
+            self.assertEqual(receipts(), set())
+            self.assertTrue(ledger.delete(kept["id"]))
+            self.assertEqual(ledger.type_counts(), [])
+            ledger.add(None, BLUE, "数量待补", b"pending-only")
+            self.assertTrue(ledger.delete(ledger.list()[0]["id"]))
+            self.assertEqual(receipts(), set())
+            ledger.add(None, BLUE, "数量待补", b"shared-manual")
+            pending = ledger.list()[0]
+            with ledger.db:
+                ledger.db.execute("CREATE TABLE manual_adjustments (quantity_screenshot_id TEXT)")
+                ledger.db.execute("INSERT INTO manual_adjustments VALUES (?)", (pending["screenshot_id"],))
+            ledger.dismiss(pending["id"])
+            self.assertEqual(receipts(), {b"shared-manual"})
+
+    def test_update_entry_changes_quantity_and_pack_type_and_rolls_back_with_counts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "history.sqlite3"
+            with closing(Ledger(path)) as ledger, closing(Ledger(path)) as other:
+                ledger.add(5, BLUE, "已确认", b"reward")
+                ledger.add(None, UNKNOWN, "数量待补")
+                pending, confirmed = ledger.list()
+                self.assertTrue(ledger.update_entry(confirmed["id"], 2, " Rare "))
+                self.assertEqual(other.spark_total(), 2)
+                self.assertTrue(other.update_entry(confirmed["id"], 3, ACTIVITY))
+                self.assertEqual(ledger.spark_total(), 0)
+                self.assertTrue(ledger.update_entry(pending["id"], 4, "傳說級"))
+                self.assertFalse(ledger.update_entry(1000, 1, BLUE))
+                self.assertEqual([(r["quantity"], r["pack_type"], r["reason"]) for r in other.list()],
+                                 [(4, "传说", "已手动补填"), (3, ACTIVITY, "已确认")])
+                self.assertEqual(ledger.list()[1]["screenshot_id"], confirmed["screenshot_id"])
+                with ledger.db:
+                    ledger.db.execute("""CREATE TRIGGER reject_count BEFORE INSERT ON pack_type_counts
+                                         BEGIN SELECT RAISE(ABORT, 'count failure'); END""")
+                    ledger.db.execute("""CREATE TRIGGER reject_cleanup BEFORE DELETE ON pack_screenshots
+                                         BEGIN SELECT RAISE(ABORT, 'cleanup failure'); END""")
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "count failure"):
+                    ledger.update_entry(confirmed["id"], 6, BLUE)
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "cleanup failure"):
+                    ledger.delete(confirmed["id"])
+                with self.assertRaises(sqlite3.IntegrityError):
+                    ledger.update_entry(pending["id"], 0, BLUE)
+                self.assertEqual(ledger.spark_total(), 4)
+                self.assertEqual(ledger.event_counts()[0]["count"], 3)
+                self.assertEqual(other.list()[1]["quantity"], 3)
+                self.assertEqual(ledger.db.execute("SELECT webp FROM pack_screenshots").fetchone()[0], b"reward")
+
     def test_pack_type_normalization_and_spark_membership(self):
         for name, aliases in (
             ("稀有", ("稀有", " 普通（蓝色） ", " Rare ", "r A r E")),
@@ -547,15 +687,207 @@ class LedgerTests(unittest.TestCase):
                 ledger.close()
 
 
+class WindowDetectionTests(unittest.TestCase):
+    def setUp(self):
+        with patch.object(sys, "path", [str(CLIENT), *sys.path]):
+            import capture
+
+        self.capture = capture
+        capture._clear_apex_window_cache()
+        self.addCleanup(capture._clear_apex_window_cache)
+
+    def test_cached_identity_uses_hwnd_and_pid_and_known_non_apex_never_uses_title(self):
+        capture = self.capture
+        pid = 123
+
+        def window_pid(_hwnd, target):
+            target._obj.value = pid
+
+        def image_name(_process, _flags, path, _length):
+            path.value = r"C:\Browser\browser.exe" if pid == 123 else r"C:\Games\r5apex_dx12.exe"
+            return True
+
+        with patch.object(capture._user, "GetWindowThreadProcessId", side_effect=window_pid), patch.object(
+                capture._kernel, "OpenProcess", return_value=42) as opened, patch.object(
+                capture._kernel, "QueryFullProcessImageNameW", side_effect=image_name), patch.object(
+                capture._kernel, "CloseHandle") as closed, patch.object(capture._user, "GetWindowTextW") as title:
+            self.assertFalse(capture._is_apex_window(100))
+            self.assertFalse(capture._is_apex_window(100))
+            title.assert_not_called()
+            pid = 456
+            self.assertTrue(capture._is_apex_window(100, allow_title=False))
+            self.assertTrue(capture._is_apex_window(100))
+            self.assertTrue(capture._is_apex_window(200))
+            self.assertEqual(opened.call_args_list, [call(0x1000, False, 123), call(0x1000, False, 456),
+                                                     call(0x1000, False, 456)])
+            self.assertEqual(closed.call_args_list, [call(42)] * 3)
+
+    def test_failed_process_lookup_respects_title_flag_and_cache_limit(self):
+        capture = self.capture
+
+        def window_pid(hwnd, target):
+            target._obj.value = hwnd + 1
+
+        def window_title(_hwnd, title, _length):
+            title.value = "Apex Legends™"
+
+        with patch.object(capture._user, "GetWindowThreadProcessId", side_effect=window_pid), patch.object(
+                capture._kernel, "OpenProcess", side_effect=[0, 42, *([0] * 64)]) as opened, patch.object(
+                capture._kernel, "QueryFullProcessImageNameW", return_value=False), patch.object(
+                capture._kernel, "CloseHandle"), patch.object(capture._user, "GetWindowTextW", side_effect=window_title):
+            self.assertFalse(capture._is_apex_window(0, allow_title=False))
+            self.assertTrue(capture._is_apex_window(0))
+            opened.assert_called_once()
+            self.assertTrue(capture._is_apex_window(1))
+            for hwnd in range(2, 65):
+                self.assertFalse(capture._is_apex_window(hwnd, allow_title=False))
+            self.assertTrue(capture._is_apex_window(0))
+            self.assertEqual(opened.call_count, 66)
+
+
 class DesktopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with patch.object(sys, "path", [str(CLIENT), *sys.path]):
+            from pack_tracker import desktop
+
+        cls.desktop = desktop
+
+    def test_standalone_receipts_load_locally_and_update_only_opens_browser_on_click(self):
+        from pack_tracker import standalone_services as services
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.desktop.Desktop, "start"), patch.object(
+                services.webbrowser, "open") as browser, patch.object(services, "show_screenshot") as view, patch(
+                "urllib.request.urlopen", side_effect=AssertionError("unexpected network request")), patch(
+                "subprocess.Popen", side_effect=AssertionError("unexpected process")), patch.object(
+                services, "Event", wraps=services.Event) as wake:
+            root = tk.Tk()
+            desktop = self.desktop.Desktop(root, folder=folder)
+            try:
+                self.assertIsInstance(desktop.receipts, services.LocalPackReceipts)
+                self.assertFalse(hasattr(desktop.receipts, "worker"))
+                wake.assert_called_once()
+                self.assertFalse(desktop.receipts.wake.is_set())
+                desktop.db.add(1, BLUE, "已确认", b"receipt")
+                digest = desktop.db.list()[0]["screenshot_id"]
+                self.assertEqual(desktop.receipts.load(digest), (b"receipt", "本机截图"))
+                desktop.receipts.show(root, digest, "开箱奖励")
+                self.assertEqual(view.call_args.args[:3], (root, "开箱奖励截图", f"开箱奖励-{digest[:12]}.webp"))
+                self.assertEqual(view.call_args.args[3](), (b"receipt", "本机截图"))
+                with self.assertRaisesRegex(ValueError, "没有这张截图"):
+                    desktop.receipts.load("0" * 64)
+                with desktop.db.db as database:
+                    database.execute("UPDATE pack_screenshots SET webp=? WHERE digest=?", (b"new", digest))
+                with self.assertRaisesRegex(ValueError, "截图校验失败"):
+                    desktop.receipts.load(digest)
+                browser.assert_not_called()
+                sidebar = next(widget for widget in root.winfo_children() if type(widget) is tk.Frame)
+                widgets = [widget for widget in sidebar.winfo_children() if "text" in widget.keys()]
+                self.assertIn("v1.2.1", [widget.cget("text") for widget in widgets])
+                next(widget for widget in widgets if widget.cget("text") == "检查更新").invoke()
+                browser.assert_called_once_with(services.RELEASES_URL)
+            finally:
+                desktop.close()
+
+    def test_manual_edit_and_delete_refresh_the_spark_and_type_pills(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.desktop.Desktop, "start"):
+            root = tk.Tk()
+            desktop = self.desktop.Desktop(root, folder=folder)
+            try:
+                self.assertTrue(desktop.edit_button.instate(["disabled"]))
+                self.assertTrue(desktop.delete_button.instate(["disabled"]))
+
+                def fill(title, expected_amount, expected_type, options, quantity, pack_type):
+                    window = next(widget for widget in root.winfo_children() if isinstance(widget, tk.Toplevel))
+                    try:
+                        self.assertEqual(window.title(), title)
+                        pane = window.winfo_children()[0]
+                        amount = pane.grid_slaves(row=0, column=1)[0]
+                        name = pane.grid_slaves(row=1, column=1)[0]
+                        self.assertEqual((amount.get(), name.get()), (expected_amount, expected_type))
+                        self.assertEqual(tuple(name.cget("values")), options)
+                        self.assertEqual(str(name.cget("state")), "normal")
+                        amount.delete(0, "end")
+                        amount.insert(0, str(quantity))
+                        name.set(pack_type)
+                        pane.grid_slaves(row=3)[0].winfo_children()[-1].invoke()
+                    except Exception as exc:
+                        errors.append(exc)
+                        window.destroy()
+
+                errors = []
+                root.update()
+                root.after(100, fill, "手动补记", "", BLUE, SPARK_TYPES, 5, BLUE)
+                desktop.manual()
+                self.assertEqual(errors, [])
+                self.assertEqual((desktop.total.get(), desktop.spark_total.get()), ("5", "5"))
+                desktop.store(lambda: desktop.db.add(None, ACTIVITY, "数量待补"))
+                confirmed = str(desktop.db.list()[1]["id"])
+                desktop.table.selection_set(confirmed)
+                desktop.selection()
+                self.assertTrue(desktop.edit_button.instate(["!disabled"]))
+                self.assertTrue(desktop.delete_button.instate(["!disabled"]))
+                root.after(100, fill, "修改记录", "5", BLUE, (*SPARK_TYPES, ACTIVITY), 3, "绯红神话")
+                desktop.edit_button.invoke()
+                self.assertEqual(errors, [])
+                self.assertEqual((desktop.total.get(), desktop.spark_total.get()), ("3", "0"))
+                self.assertIn(("绯红神话", 3), desktop.shown_type_counts)
+                self.assertIn((BLUE, 0), desktop.shown_type_counts)
+                with patch.object(self.desktop.messagebox, "askyesno", side_effect=(False, True)) as confirm:
+                    desktop.delete_button.invoke()
+                    self.assertEqual(desktop.total.get(), "3")
+                    desktop.delete_button.invoke()
+                    self.assertEqual(confirm.call_count, 2)
+                self.assertEqual((desktop.total.get(), desktop.spark_total.get(), desktop.pending.get()), ("0", "0", "1"))
+                self.assertEqual(desktop.shown_type_counts, tuple((name, 0) for name in SPARK_TYPES))
+                self.assertTrue(desktop.delete_button.instate(["disabled"]))
+                desktop.table.selection_set(str(desktop.db.list()[0]["id"]))
+                desktop.selection()
+                self.assertTrue(desktop.edit_button.instate(["!disabled"]))
+                self.assertTrue(desktop.delete_button.instate(["!disabled"]))
+            finally:
+                desktop.close()
+
+    def test_replay_window_shows_normalized_type_totals_and_pending_batches(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.desktop.Desktop, "start"):
+            root = tk.Tk()
+            desktop = self.desktop.Desktop(root, folder=folder)
+            try:
+                batches = [Entry(i, quantity, name, "结果", "batch") for i, (quantity, name) in enumerate(
+                    ((50, "RARE"), (72, BLUE), (2, ACTIVITY), (None, UNKNOWN), (4, "史詩")))]
+                desktop.display_replay([("第一段.mp4", batches[:2]), ("第二段.mp4", batches[2:])])
+                window = next(widget for widget in root.winfo_children() if isinstance(widget, tk.Toplevel))
+                pane = window.winfo_children()[0]
+                self.assertEqual(pane.grid_slaves(row=0)[0].cget("text"), "总计 128 个 · 火花计数 126 · 5 批 · 1 批待补")
+                self.assertEqual(pane.grid_slaves(row=1)[0].cget("text"), f"稀有 122 · 史诗 4 · {ACTIVITY} 2")
+            finally:
+                desktop.close()
+
+    def test_replay_cli_configures_utf8_and_exits_cleanly_with_or_without_a_console(self):
+        desktop = self.desktop
+        stdout, stderr = Mock(), Mock()
+        with patch.object(sys, "argv", ["desktop.py", "--replay", "中文.mp4"]), patch.object(
+                desktop, "replay_cli", side_effect=ValueError("无法打开视频：中文.mp4")), patch.object(
+                desktop.messagebox, "showerror") as dialog:
+            for streams in ((stdout, stderr), (None, None)):
+                with patch.object(sys, "stdout", streams[0]), patch.object(sys, "stderr", streams[1]):
+                    with self.assertRaises(SystemExit) as exited:
+                        desktop.main()
+                    self.assertEqual(exited.exception.code, 1)
+            dialog.assert_not_called()
+        for stream in stdout, stderr:
+            stream.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
+        stderr.write.assert_any_call("回放失败：无法打开视频：中文.mp4")
+
     def test_type_pills_refresh_and_wrap_in_standalone_and_embedded_modes(self):
-        client = Path(__file__).resolve().parents[1] / "client"
-        with patch.object(sys, "path", [str(client), *sys.path]):
-            from pack_tracker.desktop import Desktop, configure_style
+        with patch.object(sys, "path", [str(CLIENT), *sys.path]):
+            import pack_receipts
+
+        Desktop, configure_style = self.desktop.Desktop, self.desktop.configure_style
 
         for embedded in (False, True):
-            with self.subTest(embedded=embedded), tempfile.TemporaryDirectory() as folder, patch(
-                    "pack_tracker.desktop.PackReceipts"), patch("pack_tracker.desktop.update_button"), patch.object(
+            with self.subTest(embedded=embedded), tempfile.TemporaryDirectory() as folder, patch.object(
+                    pack_receipts, "PackReceipts") as receipts, patch.object(
                     Desktop, "start") as start:
                 root = tk.Tk()
                 root.tk.call("tk", "scaling", 2.0 if embedded else 96 / 72)
@@ -577,6 +909,9 @@ class DesktopTests(unittest.TestCase):
                     root.update()
                     if embedded:
                         start.assert_not_called()
+                        receipts.assert_called_once_with(Path(folder) / "history.sqlite3")
+                    else:
+                        receipts.assert_not_called()
                     widths = [card.winfo_width() for card, *_ in desktop.fact_cards]
                     self.assertLessEqual(max(widths) - min(widths), 1)
                     self.assertEqual(desktop.spark_total.get(), "0")

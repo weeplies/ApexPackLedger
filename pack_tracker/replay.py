@@ -22,15 +22,21 @@ REWARD_SETTLE_SECONDS = 0.55
 
 
 class CaptureSession:
-    def __init__(self, save=None, *, counter=None):
+    def __init__(self, save=None, *, counter=None, warm_up=True):
         self.detector = PackScreenDetector()
         self.counter = counter if counter is not None else Counter()
         self.save = save
         self.pending = None
         self.interval = PROBE_INTERVAL
-        self.detector.warm_up()
+        self._warmed_up = False
+        if warm_up:
+            self.detector.warm_up()
+            self._warmed_up = True
 
     def read(self, frame, at, original=None):
+        if frame is not None and not self._warmed_up:
+            self.detector.warm_up()
+            self._warmed_up = True
         original = frame if original is None else original
         started = perf_counter()
         screen = self.detector.read(frame)

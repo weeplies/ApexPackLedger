@@ -51,8 +51,14 @@ class Ledger:
     def __init__(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=5.0)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout=5000")
+        try:
+            self.db.execute("PRAGMA journal_mode=WAL").fetchone()
+        except sqlite3.OperationalError:
+            # The current journal mode remains usable if WAL cannot be enabled.
+            pass
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute("""
@@ -97,6 +103,11 @@ class Ledger:
             ON CONFLICT(pack_type) DO UPDATE SET count = count + excluded.count,
                 is_spark = excluded.is_spark, updated_at = max(updated_at, excluded.updated_at)
         """, (pack_type, quantity, int(is_spark_pack(pack_type)), now))
+
+    def _remove_type_count(self, pack_type, quantity, now):
+        self.db.execute("UPDATE pack_type_counts SET count = max(0, count - ?), updated_at = ? "
+                        "WHERE pack_type = ?", (quantity, now, pack_type))
+        self.db.execute("DELETE FROM pack_type_counts WHERE pack_type = ? AND count = 0", (pack_type,))
 
     def add(self, quantity, pack_type, reason, screenshot=None, quantity_screenshot=None):
         pack_type = normalize_pack_type(pack_type)
@@ -152,9 +163,52 @@ class Ledger:
                 now = datetime.now().astimezone().isoformat(timespec="seconds")
                 self._add_type_count(pack_type, quantity, now)
 
-    def dismiss(self, entry_id):
+    def update_entry(self, entry_id, quantity, pack_type) -> bool:
+        if type(quantity) is not int or quantity <= 0:
+            raise sqlite3.IntegrityError("数量必须为正整数。")
+        pack_type = normalize_pack_type(pack_type)
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
         with self.db:
-            self.db.execute("DELETE FROM entries WHERE id = ? AND quantity IS NULL", (entry_id,))
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute("SELECT quantity, pack_type, reason FROM entries WHERE id = ?",
+                                  (entry_id,)).fetchone()
+            if row is None:
+                return False
+            reason = "已手动补填" if row["quantity"] is None else row["reason"]
+            self.db.execute("UPDATE entries SET quantity = ?, pack_type = ?, reason = ? WHERE id = ?",
+                            (quantity, pack_type, reason, entry_id))
+            if row["quantity"] is not None:
+                self._remove_type_count(row["pack_type"], row["quantity"], now)
+            self._add_type_count(pack_type, quantity, now)
+            return True
+
+    def _delete(self, entry_id, *, pending_only):
+        with self.db:
+            row = self.db.execute("DELETE FROM entries WHERE id = ? AND (quantity IS NULL OR NOT ?) "
+                                  "RETURNING quantity, pack_type, screenshot_id, quantity_screenshot_id",
+                                  (entry_id, pending_only)).fetchone()
+            if row is None:
+                return False
+            if row["quantity"] is not None:
+                now = datetime.now().astimezone().isoformat(timespec="seconds")
+                self._remove_type_count(row["pack_type"], row["quantity"], now)
+            manual_columns = {column[1] for column in self.db.execute("PRAGMA table_info(manual_adjustments)")}
+            manual_refs = [f"manual_adjustments.{column} = pack_screenshots.digest"
+                           for column in ("screenshot_id", "quantity_screenshot_id") if column in manual_columns]
+            cleanup = """DELETE FROM pack_screenshots WHERE digest IN (?, ?)
+                         AND NOT EXISTS (SELECT 1 FROM entries WHERE screenshot_id = pack_screenshots.digest
+                                         OR quantity_screenshot_id = pack_screenshots.digest)"""
+            if manual_refs:
+                # Existing installations can share screenshot blobs with the uploader's manual counter.
+                cleanup += " AND NOT EXISTS (SELECT 1 FROM manual_adjustments WHERE " + " OR ".join(manual_refs) + ")"
+            self.db.execute(cleanup, (row["screenshot_id"], row["quantity_screenshot_id"]))
+            return True
+
+    def delete(self, entry_id) -> bool:
+        return self._delete(entry_id, pending_only=False)
+
+    def dismiss(self, entry_id):
+        self._delete(entry_id, pending_only=True)
 
     def close(self):
         self.db.close()
